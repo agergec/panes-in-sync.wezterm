@@ -51,6 +51,12 @@ local config = {}
 -- Event emitted after a config override change to re-tint excluded panes
 local REPAINT_EVENT = 'panes-in-sync.repaint-excluded'
 
+-- Platform: shortcut defaults, keyboard layout detection and how the pane
+-- tools run `wezterm cli` differ per OS
+local IS_MAC = wezterm.target_triple:find('apple') ~= nil
+local IS_WINDOWS = wezterm.target_triple:find('windows') ~= nil
+local IS_LINUX = not IS_MAC and not IS_WINDOWS
+
 -- Immediate status refresh supplied by the user's config (opts.refresh_status);
 -- without it the status catches up on the next status tick.
 local refresh_status_fn = nil
@@ -183,7 +189,7 @@ local SYNC_LAYOUT_BY_MACOS_ID = {
 
 -- Current macOS keyboard layout id, nil when unknown / not macOS
 local function macos_layout_id()
-  if not wezterm.target_triple:find('apple') then
+  if not IS_MAC then
     return nil
   end
   local ok, success, stdout, stderr = pcall(wezterm.run_child_process, {
@@ -197,6 +203,27 @@ local function macos_layout_id()
   return (stdout or ''):gsub('%s+$', '')
 end
 
+-- Linux (X11 / XWayland): `setxkbmap -query` -> preset, nil when unknown
+local SYNC_LAYOUT_BY_XKB = {
+  ['us'] = 'us',
+  ['tr'] = 'turkish_q_pc', -- plain "tr" is Turkish Q; variants (f, alt...) are not
+}
+
+local function linux_layout_preset()
+  local ok, success, stdout = pcall(wezterm.run_child_process, { 'setxkbmap', '-query' })
+  if not ok or not success then
+    wezterm.log_warn('panes-in-sync: setxkbmap -query failed, cannot detect the keyboard layout')
+    return nil, nil
+  end
+  local layout = (stdout or ''):match('layout:%s*([^,%s]+)')
+  local variant = (stdout or ''):match('variant:%s*([^,%s]*)')
+  local id = tostring(layout) .. ((variant and variant ~= '') and ('(' .. variant .. ')') or '')
+  if variant and variant ~= '' then
+    return nil, id
+  end
+  return SYNC_LAYOUT_BY_XKB[layout or ''], id
+end
+
 -- Resolve option `layout` ('auto', a preset name or a custom table) into a
 -- layout table; unknown / undetectable layouts fall back to 'us'.
 local function sync_resolve_layout(layout)
@@ -206,8 +233,17 @@ local function sync_resolve_layout(layout)
   end
   local name = layout or 'auto'
   if name == 'auto' then
-    local id = macos_layout_id()
-    name = id and SYNC_LAYOUT_BY_MACOS_ID[id] or nil
+    local id = nil
+    if IS_MAC then
+      id = macos_layout_id()
+      name = id and SYNC_LAYOUT_BY_MACOS_ID[id] or nil
+    elseif IS_LINUX then
+      name, id = linux_layout_preset()
+    else
+      -- Windows: no detection; set the `layout` option
+      name = nil
+      id = 'windows (not detected)'
+    end
     if not name then
       wezterm.log_warn('panes-in-sync: keyboard layout ' .. tostring(id)
         .. ' has no preset, using "us". Set the `layout` option (a preset name or a custom table)')
@@ -561,8 +597,12 @@ local function sync_key_table(keys, layout)
   for _, ph in ipairs(layout.physical or {}) do
     add(ph.key, ph.mods, action.SendKey { key = ph.send })
   end
-  -- 4. Option (AltGr) characters
-  add_chars(layout.option or '', { 'NONE', 'ALT' })
+  -- 4. Option (AltGr) characters; Windows reports AltGr as Ctrl+Alt
+  if IS_WINDOWS then
+    add_chars(layout.option or '', { 'NONE', 'ALT', 'CTRL|ALT' })
+  else
+    add_chars(layout.option or '', { 'NONE', 'ALT' })
+  end
   -- 4b. Left Option = Meta readline keys (left Option sends ESC+key on macOS)
   for _, ch in ipairs(layout.meta or {}) do
     add(ch, 'ALT', action.SendKey { key = ch, mods = 'ALT' })
@@ -756,39 +796,99 @@ local function shell_quote(s)
   return "'" .. (tostring(s):gsub("'", "'\\''")) .. "'"
 end
 
--- "WEZTERM_UNIX_SOCKET=<own gui socket> " ('' when it cannot be found)
-local function pane_cli_env()
-  local dir = wezterm_runtime_dir()
-  local env = ''
+-- This GUI process's own mux socket, nil when it cannot be found
+local function own_gui_socket()
   local ok, pid = pcall(function()
     return wezterm.procinfo.pid()
   end)
-  if ok and pid then
-    local sock = dir .. '/gui-sock-' .. tostring(pid)
-    if #wezterm.glob(sock) > 0 then
-      env = 'WEZTERM_UNIX_SOCKET=' .. shell_quote(sock) .. ' '
-    else
-      wezterm.log_warn('pane move: own GUI socket not found (' .. sock .. '), using the default socket')
-    end
+  if not ok or not pid then
+    wezterm.log_warn('pane move: own GUI pid unknown, using the default socket')
+    return nil
   end
-  return env
+  local sock = wezterm_runtime_dir() .. '/gui-sock-' .. tostring(pid)
+  if #wezterm.glob(sock) == 0 then
+    wezterm.log_warn('pane move: own GUI socket not found (' .. sock .. '), using the default socket')
+    return nil
+  end
+  return sock
 end
 
--- One `wezterm cli <args>` command line, quoted, without redirections
-local function pane_cli_command(args)
-  local parts = { shell_quote(wezterm.executable_dir .. '/wezterm'), 'cli' }
-  for _, a in ipairs(args) do
-    table.insert(parts, shell_quote(a))
+local function pane_cli_log()
+  return wezterm_runtime_dir() .. '/pane-move-error.log'
+end
+
+-- macOS / Linux: one /bin/sh script, `set -e` stops at the first failure
+local function pane_cli_run_sh(cmds, what)
+  local sock = own_gui_socket()
+  local env = sock and ('WEZTERM_UNIX_SOCKET=' .. shell_quote(sock) .. ' ') or ''
+  local exe = shell_quote(wezterm.executable_dir .. '/wezterm')
+  local lines = { 'set -e' }
+  for _, c in ipairs(cmds) do
+    local parts = { exe, 'cli' }
+    for _, a in ipairs(c) do
+      table.insert(parts, shell_quote(a))
+    end
+    table.insert(lines, env .. table.concat(parts, ' ') .. ' >/dev/null')
   end
-  return table.concat(parts, ' ')
+  local script = '{ ' .. table.concat(lines, '\n') .. '\n} 2>' .. shell_quote(pane_cli_log())
+  wezterm.log_info(what .. ' - running script:\n' .. script)
+  wezterm.background_child_process { '/bin/sh', '-c', script }
+end
+
+-- Windows: no /bin/sh, and cmd.exe does not take escaped quotes in its
+-- arguments, so the steps go into a temporary .cmd file that deletes itself.
+-- Arguments are pane ids and fixed flags only (checked), so they need no
+-- quoting; paths are double-quoted.
+local pane_cli_script_seq = 0
+local function pane_cli_run_cmd(cmds, what)
+  local function win(path)
+    return (path:gsub('/', '\\'))
+  end
+  local dir = win(wezterm_runtime_dir())
+  local log = win(pane_cli_log())
+  local exe = win(wezterm.executable_dir .. '/wezterm.exe')
+  local sock = own_gui_socket()
+  local lines = { '@echo off', 'type NUL > "' .. log .. '"' }
+  if sock then
+    table.insert(lines, 'set "WEZTERM_UNIX_SOCKET=' .. win(sock) .. '"')
+  end
+  for _, c in ipairs(cmds) do
+    for _, a in ipairs(c) do
+      if not tostring(a):match('^[%w%-_]+$') then
+        error('unsafe wezterm cli argument for cmd.exe: ' .. tostring(a))
+      end
+    end
+    table.insert(lines, '"' .. exe .. '" cli ' .. table.concat(c, ' ') .. ' >NUL 2>>"' .. log .. '" || goto :done')
+  end
+  table.insert(lines, ':done')
+  table.insert(lines, '(goto) 2>NUL & del "%~f0"')
+  pane_cli_script_seq = pane_cli_script_seq + 1
+  local file = dir .. '\\pane-move-' .. tostring(os.time()) .. '-' .. tostring(pane_cli_script_seq) .. '.cmd'
+  local f = assert(io.open(file, 'w'))
+  f:write(table.concat(lines, '\r\n') .. '\r\n')
+  f:close()
+  wezterm.log_info(what .. ' - running ' .. file .. ':\n' .. table.concat(lines, '\n'))
+  wezterm.background_child_process { 'cmd.exe', '/c', file }
+end
+
+-- Run `wezterm cli` steps (each a list of arguments) in order, in the
+-- background so the GUI never blocks; stops at the first failure, whose
+-- stderr is in pane-move-error.log
+local function pane_cli_run(cmds, what)
+  local ok, err = pcall(function()
+    if IS_WINDOWS then
+      pane_cli_run_cmd(cmds, what)
+    else
+      pane_cli_run_sh(cmds, what)
+    end
+  end)
+  if not ok then
+    wezterm.log_error(what .. ' - could not start wezterm cli: ' .. tostring(err))
+  end
 end
 
 local function pane_move_run(args, what)
-  local dir = wezterm_runtime_dir()
-  local cmd = pane_cli_env() .. pane_cli_command(args)
-    .. ' >/dev/null 2>' .. shell_quote(dir .. '/pane-move-error.log')
-  wezterm.log_info('pane move: ' .. what .. ' - running: ' .. cmd)
-  wezterm.background_child_process { '/bin/sh', '-c', cmd }
+  pane_cli_run({ args }, 'pane move: ' .. what)
 end
 
 -- "~/Downloads/x" from the pane's cwd (OSC 7), '' when unknown.
@@ -1100,15 +1200,7 @@ end
 -- Run `wezterm cli` steps as ONE background script (sequential, stops at
 -- the first failure, stderr in pane-move-error.log)
 local function pane_cli_script(cmds, what)
-  local env = pane_cli_env()
-  local lines = { 'set -e' }
-  for _, c in ipairs(cmds) do
-    table.insert(lines, env .. pane_cli_command(c) .. ' >/dev/null')
-  end
-  local log = shell_quote(wezterm_runtime_dir() .. '/pane-move-error.log')
-  local script = '{ ' .. table.concat(lines, '\n') .. '\n} 2>' .. log
-  wezterm.log_info(what .. ' - running script:\n' .. script)
-  wezterm.background_child_process { '/bin/sh', '-c', script }
+  pane_cli_run(cmds, what)
 end
 
 -- Disband: every pane of the tab except the focused one goes to its own tab.
@@ -1414,12 +1506,15 @@ local DEFAULTS = {
   -- Keyboard layout for sync input: 'auto' (detect on macOS, else 'us'),
   -- a preset name ('turkish_q_pc', 'us') or a custom table (see SYNC_LAYOUTS)
   layout = 'auto',
-  sync_toggle_key = { key = 'E', mods = 'CMD|SHIFT' },
-  sync_exclude_key = { key = 'X', mods = 'CMD|SHIFT' },
-  pane_move_key = { key = 'J', mods = 'CMD|SHIFT' },
+  -- macOS: Cmd+Shift. Windows / Linux: Ctrl+Shift (Cmd = the Super key
+  -- there, often taken by the desktop); exclude moves to O because
+  -- Ctrl+Shift+X is WezTerm's copy mode
+  sync_toggle_key = { key = 'E', mods = IS_MAC and 'CMD|SHIFT' or 'CTRL|SHIFT' },
+  sync_exclude_key = { key = IS_MAC and 'X' or 'O', mods = IS_MAC and 'CMD|SHIFT' or 'CTRL|SHIFT' },
+  pane_move_key = { key = 'J', mods = IS_MAC and 'CMD|SHIFT' or 'CTRL|SHIFT' },
   -- Existing binding of this key is pointed at the sync-safe palette/picker;
   -- it is added when the config has none.
-  command_palette_key = { key = 'P', mods = 'CMD|SHIFT' },
+  command_palette_key = { key = 'P', mods = IS_MAC and 'CMD|SHIFT' or 'CTRL|SHIFT' },
   -- Mouse wheel scrolls all synced panes together
   sync_mouse_wheel = true,
   -- Register 'augment-command-palette' with the plugin's entries plus
@@ -1474,9 +1569,17 @@ function M.apply_to_config(c, opts)
     .. ' extra_entries=' .. tostring(#(o.extra_palette_entries or {})))
 
   config.keys = config.keys or {}
-  table.insert(config.keys, { key = o.sync_toggle_key.key, mods = o.sync_toggle_key.mods, action = sync_toggle })
-  table.insert(config.keys, { key = o.sync_exclude_key.key, mods = o.sync_exclude_key.mods, action = sync_exclude_toggle })
-  table.insert(config.keys, { key = o.pane_move_key.key, mods = o.pane_move_key.mods, action = pane_move_picker })
+  -- Off macOS, Ctrl+Shift+letter may arrive as the upper or the lower case
+  -- letter (WezTerm's own defaults bind both), so bind both there
+  local function bind(k, act)
+    table.insert(config.keys, { key = k.key, mods = k.mods, action = act })
+    if not IS_MAC and k.key:match('^%u$') then
+      table.insert(config.keys, { key = k.key:lower(), mods = k.mods, action = act })
+    end
+  end
+  bind(o.sync_toggle_key, sync_toggle)
+  bind(o.sync_exclude_key, sync_exclude_toggle)
+  bind(o.pane_move_key, pane_move_picker)
 
   if o.sync_mouse_wheel then
     -- Added to the default mouse bindings, which stay in place
@@ -1507,13 +1610,14 @@ function M.apply_to_config(c, opts)
   local picker = make_command_palette_or_picker(entries)
   local found = false
   for _, k in ipairs(config.keys) do
-    if k.key == o.command_palette_key.key and k.mods == o.command_palette_key.mods then
+    if (k.key == o.command_palette_key.key or (not IS_MAC and k.key == o.command_palette_key.key:lower()))
+      and k.mods == o.command_palette_key.mods then
       k.action = picker
       found = true
     end
   end
   if not found then
-    table.insert(config.keys, { key = o.command_palette_key.key, mods = o.command_palette_key.mods, action = picker })
+    bind(o.command_palette_key, picker)
   end
 
   -- Sync-input key table, built from the final config.keys (your own

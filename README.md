@@ -74,12 +74,16 @@ override change clears WezTerm's key table stack.
 
 ## Keys (defaults)
 
-| Key | Action |
-|---|---|
-| `Cmd+Shift+E` | Sync input on/off for this tab |
-| `Cmd+Shift+X` | While syncing: exclude / include this pane |
-| `Cmd+Shift+J` | Pane mover: send / bring / gather / layouts |
-| `Cmd+Shift+P` | Command palette (sync-safe list while syncing) |
+| macOS | Windows / Linux | Action |
+|---|---|---|
+| `Cmd+Shift+E` | `Ctrl+Shift+E` | Sync input on/off for this tab |
+| `Cmd+Shift+X` | `Ctrl+Shift+O` | While syncing: exclude / include this pane |
+| `Cmd+Shift+J` | `Ctrl+Shift+J` | Pane mover: send / bring / gather / layouts |
+| `Cmd+Shift+P` | `Ctrl+Shift+P` | Command palette (sync-safe list while syncing) |
+
+On Windows and Linux, `Cmd` is the Super/Windows key, which the desktop often
+takes, so Ctrl+Shift is the default there. Exclude uses O because
+`Ctrl+Shift+X` is WezTerm's copy mode.
 
 The palette also has the layouts, gather, disband, pane rotation and swap.
 
@@ -103,6 +107,21 @@ Also exported: `pis.actions` (`sync_toggle`, `sync_exclude_toggle`,
 pane, kind, gather_right)`, `pis.notice(window, text)`,
 `pis.palette_entries(extra)` and `pis.palette_only_entries()`.
 
+## Platforms
+
+| | macOS | Linux | Windows |
+|---|---|---|---|
+| Status | tested daily | untested | untested |
+| Pane tools run `wezterm cli` via | `/bin/sh` | `/bin/sh` | a temporary `.cmd` file (`cmd.exe`) |
+| Layout auto-detection | input source (`defaults`) | `setxkbmap -query` (X11 / XWayland) | none, set `layout` |
+| AltGr characters | Option | AltGr (no modifier) | AltGr = Ctrl+Alt, bound too |
+
+Linux and Windows support is written from WezTerm's documented behavior and
+checked in a simulation, not on real machines yet. Reports and fixes are
+welcome. If a pane tool does nothing, look in
+`<home>/.local/share/wezterm/pane-move-error.log`, or
+`$XDG_RUNTIME_DIR/wezterm/` on Linux.
+
 ## Keyboard layouts
 
 WezTerm has no "any key" hook, so sync binds every character your keyboard
@@ -113,9 +132,10 @@ can type. Which characters those are depends on the layout:
 | `turkish_q_pc` | macOS Turkish-QWERTY-PC: ç ğ ı ö ş ü, Shift+i = İ, Option characters `@ € { [ ] } ~ …` |
 | `us` | macOS US / ABC. Option composes accented characters (å ∫ …), which are not mirrored |
 
-`layout = 'auto'` (the default) reads the active macOS layout at config
-load, and falls back to `us` when the layout has no preset or on Linux and
-Windows. The config has to be reloaded after you switch layouts. The lookup
+`layout = 'auto'` (the default) reads the active layout at config load:
+the input source on macOS, `setxkbmap -query` on Linux (`us`, and plain `tr`
+→ `turkish_q_pc`). It falls back to `us` when the layout has no preset, and
+always on Windows. The config has to be reloaded after you switch layouts. The lookup
 runs on every config load, and `wezterm cli` calls load the config too. So
 once you know your layout, set it explicitly:
 
