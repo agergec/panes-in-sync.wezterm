@@ -21,7 +21,7 @@
   turkish_q_pc and us, or a custom table), see SYNC_LAYOUTS.
 
   Usage (wezterm.lua), AFTER config.keys is complete:
-    local pis = require 'panes-in-sync'   -- or wezterm.plugin.require(url)
+    local pis = require 'panes-in-sync'   -- or wezterm.plugin.require("https://github.com/agergec/panes-in-sync.wezterm")
     pis.apply_to_config(config, {
       extra_palette_entries = { ... },     -- your own palette entries
       refresh_status = function(window, pane) ... end,

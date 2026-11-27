@@ -33,7 +33,7 @@ Synchronized input and pane management for [WezTerm](https://wezterm.org).
 ```lua
 local wezterm = require 'wezterm'
 local config = wezterm.config_builder()
-local pis = wezterm.plugin.require('https://github.com/<user>/panes-in-sync.wezterm')
+local pis = wezterm.plugin.require('https://github.com/agergec/panes-in-sync.wezterm')
 
 -- ... your config, including config.keys ...
 
@@ -169,13 +169,22 @@ Pull requests with presets for more layouts are welcome.
 - **Sync** is a key table that binds every key worth mirroring. Each binding re-sends the key to every pane of the tab with `SendKey`, so each pane encodes it for its own mode (vim, bracketed paste, …). WezTerm has no "any key" hook, so a key that isn't in the table reaches only the focused pane.
 - **Pane moves and layouts** run `wezterm cli split-pane --move-pane-id` / `move-pane-to-new-tab` against the GUI's own socket, as one background script, so the GUI never blocks.
 
-## Prior art
+## Credits
 
-Synchronized input follows the idea of tmux's `synchronize-panes` and
-iTerm2's Broadcast Input. [sync-panes.wez](https://github.com/annie444/sync-panes.wez)
-by Analetta Ehler is another WezTerm plugin for the same thing. This plugin is
-an independent implementation, written for non-US keyboard layouts such as
-Turkish-QWERTY-PC.
+**Authors**
+
+- **Ahmet Gökalp Ergeç** ([@agergec](https://github.com/agergec)): idea, design, daily testing on macOS
+- **Claude** (Anthropic's AI assistant): pair programmer for the implementation, testing and docs; credited as co-author on the commits
+
+**Ideas this plugin builds on**
+
+- **[tmux](https://github.com/tmux/tmux)**:
+  - `synchronize-panes` (typing into all panes of a window)
+  - `join-pane` / `break-pane` (the pane mover)
+  - `select-layout` (`even-horizontal`, `even-vertical`, `main-vertical`, `main-horizontal`, `tiled`), the model for the layouts here
+- **MobaXterm MultiExec** and **iTerm2 Broadcast Input**: the "type once, run everywhere" workflow for admin work across many hosts.
+- **[sync-panes.wez](https://github.com/annie444/sync-panes.wez)** by Analetta Ehler: an earlier WezTerm plugin for synchronized input. It was studied before this one was written, and it shaped the key-table approach. panes-in-sync is an independent implementation, written for non-US keyboard layouts; no code was copied.
+- **WezTerm** by Wez Furlong: `wezterm cli split-pane --move-pane-id`, key tables and `InputSelector` make the rest possible.
 
 ## License
 
