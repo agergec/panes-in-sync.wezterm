@@ -1,0 +1,1524 @@
+--[[
+═══════════════════════════════════════════════════════════════════════════════
+  panes-in-sync.wezterm
+═══════════════════════════════════════════════════════════════════════════════
+  Synchronized input and pane management for WezTerm.
+
+  • Sync input per tab (MobaXterm MultiExec / tmux synchronize-panes): every
+    key typed goes to all panes of the tab. Each sync session gets its own
+    color, unique across windows (window border, split lines, ⟳ tab mark,
+    SYNC status badge). Exclude a pane while syncing; the mouse wheel scrolls
+    all synced panes; typed keys jump every pane to the bottom. A sync-safe
+    command picker replaces the command palette while sync is on.
+  • Pane mover: send this pane to a new tab / window, bring any pane next
+    to this one, gather the tabs on the right into this tab.
+  • Layouts for the panes of a tab: two columns, side by side, stacked, grid,
+    main left, main top; disband a tab into one tab per pane.
+  • Status-bar notices (macOS blocks WezTerm's toast notifications).
+  • Stronger dimming of inactive panes (optional).
+
+  Usage (wezterm.lua), AFTER config.keys is complete:
+    local pis = require 'panes-in-sync'   -- or wezterm.plugin.require(url)
+    pis.apply_to_config(config, {
+      extra_palette_entries = { ... },     -- your own palette entries
+      refresh_status = function(window, pane) ... end,
+    })
+  and wire the hooks your config already owns (only one handler can set the
+  tab title / right status):
+    format-tab-title     -> pis.tab_mark(tab.tab_id)   (cells or nil)
+    update-right-status  -> pis.reconcile(window, pane) and
+                            pis.status_cells(window, pane)
+    after set_config_overrides (e.g. a theme toggle)
+                         -> pis.after_overrides_change(window)
+
+  License: MIT. See README.md.
+═══════════════════════════════════════════════════════════════════════════════
+]]
+
+local wezterm = require 'wezterm'
+local action = wezterm.action
+local mux = wezterm.mux
+
+local M = {}
+
+-- The user's config table, set by M.apply_to_config. Functions below read
+-- it when they run (key bindings, color scheme, tab index base...).
+local config = {}
+
+-- Event emitted after a config override change to re-tint excluded panes
+local REPAINT_EVENT = 'panes-in-sync.repaint-excluded'
+
+-- Immediate status refresh supplied by the user's config (opts.refresh_status);
+-- without it the status catches up on the next status tick.
+local refresh_status_fn = nil
+local function refresh_status(window, pane)
+  if not refresh_status_fn then
+    return
+  end
+  local ok, err = pcall(refresh_status_fn, window, pane)
+  if not ok then
+    wezterm.log_error('panes-in-sync: refresh_status failed - ' .. tostring(err))
+  end
+end
+
+-- Short tab title for pickers ("Tab 2 · vim")
+local function tab_label(tab)
+  local title = tab:get_title()
+  if not title or title == '' then
+    title = tab:active_pane():get_title()
+  end
+  if #title > 20 then
+    title = title:sub(1, 19) .. '…'
+  end
+  return title
+end
+
+-- --- 1. STATUS-BAR NOTICES ---
+-- Short notices in the right status bar ("This tab has only one pane", ...).
+-- Replaces window:toast_notification, which macOS blocks for WezTerm (the
+-- app is not allowed to post notifications). A notice stays NOTICE_SECONDS,
+-- a newer one replaces it; per window, kept in this config instance only.
+local NOTICE_SECONDS = 4
+local status_notices = {} -- window id -> { text = ..., token = {} }
+
+local function status_notice(window, text)
+  local ok, err = pcall(function()
+    local wid = window:window_id()
+    local token = {}
+    status_notices[wid] = { text = text, token = token }
+    wezterm.log_info('status notice - window=' .. tostring(wid) .. ' text=' .. text)
+    refresh_status(window, window:active_pane())
+    wezterm.time.call_after(NOTICE_SECONDS, function()
+      local n = status_notices[wid]
+      if n and n.token == token then
+        status_notices[wid] = nil
+        pcall(function()
+          refresh_status(window, window:active_pane())
+        end)
+      end
+    end)
+  end)
+  if not ok then
+    wezterm.log_error('status notice failed - text=' .. tostring(text) .. ' error=' .. tostring(err))
+  end
+end
+
+
+-- --- 2. SYNCHRONIZED INPUT (MobaXterm MultiExec / tmux synchronize-panes) ---
+-- WezTerm has no "any key pressed" hook, so sync mode is a key table that
+-- binds every key worth mirroring; each binding re-sends that key to every
+-- pane of the active tab via SendKey (so each pane encodes it for its own
+-- mode: vim's application cursor keys, bracketed paste, etc.).
+--
+-- Sync is per TAB (synced tab ids live in wezterm.GLOBAL.sync_tabs), but the
+-- key table stack is per GUI window and WezTerm has no tab-switch event. So
+-- the key table stays active while ANY tab of the window is synced, and every
+-- key checks at press time whether the active tab is synced; if not, the key
+-- goes to the focused pane only. Typing is therefore always routed right
+-- immediately; only the window border / status catch up on the next status
+-- tick (sync_reconcile, at most ~1s).
+--
+-- Built for the macOS Turkish-QWERTY-PC layout. WezTerm matches a key three
+-- times (physical, raw unmodified key, then the produced character), so a
+-- binding like ","+SHIFT or "q"+ALT would hijack ";" or "@" in the raw pass.
+-- Modifier variants are therefore only bound for characters that are never
+-- an unmodified key on this layout. Exception: the left-Option (Meta)
+-- readline keys in step 4b; their right-Option characters (∫ ƒ ∂ ÷ ¬ ü ç ¥)
+-- are then typed as Meta keys too, but only while a tab is synced.
+-- Keys NOT in the table (dead-key compositions such as "â", Cmd shortcuts)
+-- still reach the active pane only.
+local SYNC_TABLE = 'sync_panes'
+
+-- Synced tab ids. Tab ids are never reused, so closed tabs need no cleanup.
+local function sync_tabs()
+  return wezterm.GLOBAL.sync_tabs or {}
+end
+
+local function sync_tab_is_on(tab)
+  return tab ~= nil and sync_tabs()[tostring(tab:tab_id())] ~= nil
+end
+
+-- Session colors: every synced tab gets a color slot, and a new session takes
+-- the first slot no other synced tab uses. wezterm.GLOBAL is shared by all
+-- windows of this WezTerm process, so two sessions in different windows get
+-- different colors too (a separate wezterm-gui process has its own GLOBAL).
+-- `ansi` indexes the color scheme's ansi list (1-based, 2 = red), `name` is
+-- the matching palette name for tab bar / status formatting, so every color
+-- follows the light/dark theme.
+local SYNC_COLORS = {
+  { ansi = 2, name = 'Maroon' }, -- red
+  { ansi = 5, name = 'Navy' },   -- blue
+  { ansi = 3, name = 'Green' },  -- green
+  { ansi = 4, name = 'Olive' },  -- yellow
+  { ansi = 6, name = 'Purple' }, -- purple
+  { ansi = 7, name = 'Teal' },   -- cyan
+}
+
+-- First slot not used by any synced tab; when all are taken, cycle.
+local function sync_free_slot(set)
+  local used = {}
+  local count = 0
+  for k, _ in pairs(set) do
+    -- GLOBAL tables yield wrapped values from pairs(); index to get the number
+    local v = set[k]
+    if type(v) == 'number' then
+      used[v] = true
+    end
+    count = count + 1
+  end
+  for i = 1, #SYNC_COLORS do
+    if not used[i] then
+      return i
+    end
+  end
+  return (count % #SYNC_COLORS) + 1
+end
+
+local function sync_set_tab(tab, on)
+  local set = sync_tabs()
+  local key = tostring(tab:tab_id())
+  if on then
+    if type(set[key]) ~= 'number' then
+      set[key] = sync_free_slot(set)
+    end
+  else
+    set[key] = nil
+  end
+  -- Reassign the whole table so the GLOBAL proxy stores the change
+  wezterm.GLOBAL.sync_tabs = set
+  if on then
+    wezterm.log_info('sync color assigned - tab=' .. key .. ' slot=' .. tostring(set[key]))
+  end
+end
+
+-- Color slot of a synced tab, nil when not synced. Entries written before
+-- color slots existed (value true, kept across a config reload) get a slot now.
+local function sync_tab_slot(tab_id)
+  local key = tostring(tab_id)
+  local set = sync_tabs()
+  local v = set[key]
+  if v == nil then
+    return nil
+  end
+  if type(v) ~= 'number' then
+    set[key] = nil
+    v = sync_free_slot(set)
+    set[key] = v
+    wezterm.GLOBAL.sync_tabs = set
+    wezterm.log_info('sync color assigned (legacy entry) - tab=' .. key .. ' slot=' .. tostring(v))
+  end
+  return v
+end
+
+local function sync_color_entry(slot)
+  return SYNC_COLORS[slot] or SYNC_COLORS[1]
+end
+
+-- ansi list per scheme name; get_builtin_schemes() builds a large table, so it
+-- runs once per scheme, not on every status tick
+local sync_scheme_ansi = {}
+
+-- Concrete color string of a slot in the window's current scheme (for the
+-- window border, which takes no palette names)
+local function sync_slot_color(window, slot)
+  local overrides = window:get_config_overrides() or {}
+  local scheme = overrides.color_scheme or config.color_scheme
+  local ansi = sync_scheme_ansi[scheme]
+  if ansi == nil then
+    local ok, result = pcall(function()
+      return wezterm.color.get_builtin_schemes()[scheme].ansi
+    end)
+    if ok and result then
+      ansi = result
+    else
+      wezterm.log_warn('sync color: scheme lookup failed, using fallback - scheme=' .. tostring(scheme)
+        .. ' error=' .. tostring(result))
+      ansi = false
+    end
+    sync_scheme_ansi[scheme] = ansi
+  end
+  local entry = sync_color_entry(slot)
+  if ansi and ansi[entry.ansi] then
+    return ansi[entry.ansi]
+  end
+  return 'red'
+end
+
+-- True when the window's ACTIVE tab is synced
+local function sync_is_on(window)
+  return sync_tab_is_on(window:active_tab())
+end
+
+local function sync_window_has_synced_tab(window)
+  for _, t in ipairs(window:mux_window():tabs()) do
+    if sync_tab_is_on(t) then
+      return true
+    end
+  end
+  return false
+end
+
+-- Panes excluded from sync (CMD+SHIFT+X), keyed by pane id. Kept in
+-- wezterm.GLOBAL so a config reload does not forget them; cleared when sync
+-- is turned off. Pane ids are never reused, so closed panes need no cleanup.
+local function sync_excluded()
+  return wezterm.GLOBAL.sync_excluded or {}
+end
+
+local function sync_is_excluded(p)
+  return sync_excluded()[tostring(p:pane_id())] == true
+end
+
+local function sync_set_excluded(p, excluded)
+  local set = sync_excluded()
+  set[tostring(p:pane_id())] = excluded or nil
+  -- Reassign the whole table so the GLOBAL proxy stores the change
+  wezterm.GLOBAL.sync_excluded = set
+end
+
+-- Excluded panes get a red-tinted background so they stand out (WezTerm has
+-- no per-pane colors in the config). The tint is the window's background
+-- mixed with its scheme's red, so it follows the light/dark theme. It is set
+-- with the terminal's own "set background" sequence (OSC 11; OSC 111 resets
+-- it): injected straight into the terminal for local panes, written to the
+-- pane's tty for mux (unix domain) panes, where inject_output does not work.
+-- A program that resets the terminal (`reset`) clears the tint; toggling
+-- the exclusion off and on brings it back.
+local SYNC_TINT_MIX = 0.28
+
+local function sync_tint_color(window)
+  local ok, color = pcall(function()
+    local pal = window:effective_config().resolved_palette
+    local br, bg, bb = wezterm.color.parse(pal.background):srgba_u8()
+    local rr, rg, rb = wezterm.color.parse(pal.ansi[2]):srgba_u8()
+    local function mix(a, b)
+      return math.floor(a * (1 - SYNC_TINT_MIX) + b * SYNC_TINT_MIX + 0.5)
+    end
+    return string.format('#%02x%02x%02x', mix(br, rr), mix(bg, rg), mix(bb, rb))
+  end)
+  if ok and color then
+    return color
+  end
+  wezterm.log_warn('sync tint: palette lookup failed, using fallback - ' .. tostring(color))
+  return '#4a1c1c'
+end
+
+local function sync_paint(window, p, excluded)
+  local seq
+  if excluded then
+    seq = '\27]11;' .. sync_tint_color(window) .. '\27\\'
+  else
+    seq = '\27]111\27\\'
+  end
+  local ok, err = pcall(function()
+    if p:get_domain_name() == 'local' then
+      p:inject_output(seq)
+      return
+    end
+    local tty = p:get_tty_name()
+    if not tty or tty == '' then
+      error('no tty name for pane')
+    end
+    local f = assert(io.open(tty, 'w'))
+    f:write(seq)
+    f:close()
+  end)
+  if not ok then
+    wezterm.log_warn('sync tint: could not paint pane=' .. tostring(p:pane_id())
+      .. ' excluded=' .. tostring(excluded) .. ' - ' .. tostring(err))
+  end
+end
+
+-- After a theme change, re-tint the excluded panes of the window in the new
+-- theme's colors (M.after_overrides_change emits it; waits for the new palette).
+wezterm.on(REPAINT_EVENT, function(window)
+  wezterm.time.call_after(0.3, function()
+    pcall(function()
+      for _, tab in ipairs(window:mux_window():tabs()) do
+        for _, p in ipairs(tab:panes()) do
+          if sync_is_excluded(p) then
+            sync_paint(window, p, true)
+          end
+        end
+      end
+    end)
+  end)
+end)
+
+-- Panes that receive a mirrored key: the tab's non-excluded panes, or only
+-- the focused pane when the active tab is not synced, an overlay (SSH
+-- selector, command palette, search) has the focus, the pane is zoomed
+-- (CMD+SHIFT+ENTER) or the focused pane is itself excluded. tab:panes()
+-- lists hidden panes of a zoomed tab too, so check is_zoomed.
+local function sync_targets(window, pane)
+  local tab = window:active_tab()
+  if not tab or not sync_tab_is_on(tab) then
+    return { pane }
+  end
+  local infos = tab:panes_with_info()
+  local panes, found = {}, false
+  for _, info in ipairs(infos) do
+    if info.is_zoomed then
+      return { pane }
+    end
+    if not sync_is_excluded(info.pane) then
+      table.insert(panes, info.pane)
+    end
+    if info.pane:pane_id() == pane:pane_id() then
+      found = true
+    end
+  end
+  if found and not sync_is_excluded(pane) then
+    return panes
+  end
+  return { pane }
+end
+
+-- Status text: "⟳ SYNC", "⟳ SYNC 2/3" (2 of 3 panes get keys) or
+-- "⟳ SYNC · excluded" (the focused pane is excluded).
+local function sync_status_text(window, pane)
+  local tab = window:active_tab()
+  if not tab then
+    return '⟳ SYNC'
+  end
+  local total, excluded = 0, 0
+  for _, p in ipairs(tab:panes()) do
+    total = total + 1
+    if sync_is_excluded(p) then
+      excluded = excluded + 1
+    end
+  end
+  if sync_is_excluded(pane) then
+    return '⟳ SYNC · excluded'
+  end
+  if excluded > 0 then
+    return string.format('⟳ SYNC %d/%d', total - excluded, total)
+  end
+  return '⟳ SYNC'
+end
+
+-- Typing normally jumps a scrolled-back pane to the bottom
+-- (scroll_to_bottom_on_input), but keys sent by perform_action skip that
+-- step. Do it here for every target, so a key never lands unseen in a pane
+-- you are reading the scrollback of.
+local function sync_scroll_on_input()
+  return config.scroll_to_bottom_on_input ~= false
+end
+
+local function sync_broadcast(assignment)
+  return wezterm.action_callback(function(window, pane)
+    local jump = sync_scroll_on_input()
+    for _, p in ipairs(sync_targets(window, pane)) do
+      local ok, err = pcall(function()
+        window:perform_action(assignment, p)
+        if jump then
+          window:perform_action(action.ScrollToBottom, p)
+        end
+      end)
+      if not ok then
+        wezterm.log_error('sync input: send failed - pane=' .. tostring(p:pane_id()) .. ' error=' .. tostring(err))
+      end
+    end
+  end)
+end
+
+local function sync_key_table(keys)
+  local t, seen = {}, {}
+  local function add(key, mods, assignment)
+    mods = mods or 'NONE'
+    local id = key .. '\0' .. mods
+    if seen[id] then
+      return
+    end
+    seen[id] = true
+    table.insert(t, { key = key, mods = mods, action = sync_broadcast(assignment) })
+  end
+  local function add_chars(chars, mods_list)
+    for _, ch in utf8.codes(chars) do
+      local c = utf8.char(ch)
+      for _, mods in ipairs(mods_list) do
+        add(c, mods, action.SendKey { key = c })
+      end
+    end
+  end
+
+  -- 1. Your own text-sending bindings (Opt+Arrows, Cmd+Backspace, Opt+ü "~",
+  --    Shift+Enter...) and paste. Bound first so they are mirrored too; else
+  --    they would fall through to config.keys and reach the active pane only.
+  for _, k in ipairs(keys) do
+    local ok, a = pcall(function()
+      return k.action
+    end)
+    if ok and type(a) == 'table' then
+      if a.SendString ~= nil then
+        add(k.key, k.mods, action.SendString(a.SendString))
+      elseif a.PasteFrom ~= nil then
+        add(k.key, k.mods, action.PasteFrom(a.PasteFrom))
+      end
+    end
+  end
+
+  -- 2. Unmodified keys of the layout (letters, digits, Turkish letters, ...)
+  add_chars('abcdefghijklmnopqrstuvwxyzçğıöşü0123456789"*-,.<', { 'NONE' })
+  -- 3. Shifted characters; ASCII capitals arrive without SHIFT in WezTerm
+  add_chars('ABCDEFGHIJKLMNOPQRSTUVWXYZ', { 'NONE' })
+  add_chars("ÇĞÖŞÜİé!'^+%&/()=?_;:>", { 'NONE', 'SHIFT' })
+  -- Shift+i is "İ", but WezTerm folds a raw i+SHIFT to "I"; the physical
+  -- pass runs first, so pin the keys there. Turkish-QWERTY-PC: the i/İ key
+  -- sits at the US Quote position, the ı/I key at the US I position.
+  add('phys:Quote', 'SHIFT', action.SendKey { key = 'İ' })
+  add('phys:I', 'SHIFT', action.SendKey { key = 'I' })
+  -- 4. Option (AltGr) characters
+  add_chars('@#$£€½{[]}\\|~`¨´', { 'NONE', 'ALT' })
+  -- 4b. Left Option = Meta readline keys (left Option sends ESC+key on
+  --     macOS): Opt+B/F word back/forward, Opt+D delete word, Opt+. last
+  --     argument, Opt+U/L/C upper/lower/capitalize word, Opt+Y yank-pop.
+  --     Not bound: letters whose right-Option character is needed
+  --     (q=@ e=€ t=₺ n=~ h=^ g=ğ o=ö ı=i).
+  for _, ch in ipairs({ 'b', 'f', 'd', '.', 'u', 'l', 'c', 'y' }) do
+    add(ch, 'ALT', action.SendKey { key = ch, mods = 'ALT' })
+  end
+
+  -- 5. Control characters: Ctrl+C interrupts every pane, Ctrl+D, Ctrl+R...
+  for code = string.byte('a'), string.byte('z') do
+    add(string.char(code), 'CTRL', action.SendKey { key = string.char(code), mods = 'CTRL' })
+  end
+
+  -- 6. Named keys
+  for _, name in ipairs({
+    'Space', 'Enter', 'Tab', 'Escape', 'Backspace', 'Delete', 'Insert',
+    'UpArrow', 'DownArrow', 'LeftArrow', 'RightArrow',
+    'Home', 'End', 'PageUp', 'PageDown',
+    'F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9', 'F10', 'F11', 'F12',
+  }) do
+    add(name, 'NONE', action.SendKey { key = name })
+  end
+  add('Tab', 'SHIFT', action.SendKey { key = 'Tab', mods = 'SHIFT' })
+
+  return t
+end
+
+-- Window border and pane split lines while the active tab is synced, in
+-- that session's color (nil = no border, theme split color). Other overrides
+-- (the light/dark toggle) are kept.
+local function sync_border(window, red)
+  local overrides = window:get_config_overrides() or {}
+  if red then
+    overrides.window_frame = {
+      border_left_width = '0.4cell',
+      border_right_width = '0.4cell',
+      border_top_height = '0.2cell',
+      border_bottom_height = '0.2cell',
+      border_left_color = red,
+      border_right_color = red,
+      border_top_color = red,
+      border_bottom_color = red,
+    }
+    overrides.colors = overrides.colors or {}
+    overrides.colors.split = red
+  else
+    overrides.window_frame = nil
+    if overrides.colors then
+      overrides.colors.split = nil
+      if next(overrides.colors) == nil then
+        overrides.colors = nil
+      end
+    end
+  end
+  window:set_config_overrides(overrides)
+end
+
+-- Bring the window in line with the per-tab sync state:
+--   border on   <=> the active tab is synced
+--   key table on <=> any tab of this window is synced
+-- Order matters: changing config overrides reloads the window config, and a
+-- reload clears the key table stack. So the border (an override) is set
+-- BEFORE the key table is pushed; both requests are processed in order.
+-- The push uses replace_current so a repeated push never stacks a second
+-- copy, and turning off clears the whole stack for the same reason.
+local function sync_reconcile(window, pane)
+  -- The border color is the active tab's session color; comparing colors
+  -- (not just on/off) also repaints it on a switch between two synced tabs
+  -- and after the light/dark toggle
+  local active = window:active_tab()
+  local slot = active and sync_tab_slot(active:tab_id()) or nil
+  local want_border = slot and sync_slot_color(window, slot) or nil
+  local want_table = sync_window_has_synced_tab(window)
+  local overrides = window:get_config_overrides() or {}
+  local have_border = overrides.window_frame and overrides.window_frame.border_left_color or nil
+  local table_active = window:active_key_table() == SYNC_TABLE
+  if want_border ~= have_border then
+    sync_border(window, want_border)
+    table_active = false -- the override change clears the stack
+  end
+  if want_table and not table_active then
+    window:perform_action(action.ActivateKeyTable {
+      name = SYNC_TABLE,
+      one_shot = false,
+      prevent_fallback = false,
+      replace_current = true,
+    }, pane)
+  elseif not want_table and table_active then
+    window:perform_action(action.ClearKeyTableStack, pane)
+  end
+  if want_border ~= have_border then
+    wezterm.log_info('sync reconciled - window=' .. tostring(window:window_id())
+      .. ' border=' .. tostring(want_border) .. ' slot=' .. tostring(slot)
+      .. ' key_table=' .. tostring(want_table))
+  end
+end
+
+-- Turn sync on/off for the active tab
+local sync_toggle = wezterm.action_callback(function(window, pane)
+  local tab = window:active_tab()
+  if not tab then
+    return
+  end
+  local turn_on = not sync_tab_is_on(tab)
+  sync_set_tab(tab, turn_on)
+  if not turn_on then
+    -- Exclusions only live while the tab is synced
+    for _, p in ipairs(tab:panes()) do
+      if sync_is_excluded(p) then
+        sync_set_excluded(p, false)
+        sync_paint(window, p, false)
+      end
+    end
+  end
+  sync_reconcile(window, pane)
+  wezterm.log_info('sync input toggled - on=' .. tostring(turn_on)
+    .. ' window=' .. tostring(window:window_id())
+    .. ' tab=' .. tostring(tab:tab_id())
+    .. ' panes=' .. tostring(#tab:panes()))
+  refresh_status(window, pane)
+end)
+
+
+-- Exclude / re-include the focused pane. Only meaningful while syncing.
+local sync_exclude_toggle = wezterm.action_callback(function(window, pane)
+  if not sync_is_on(window) then
+    wezterm.log_info('sync exclude ignored - sync is off, pane=' .. tostring(pane:pane_id()))
+    return
+  end
+  local excluded = not sync_is_excluded(pane)
+  sync_set_excluded(pane, excluded)
+  sync_paint(window, pane, excluded)
+  wezterm.log_info('sync exclude toggled - pane=' .. tostring(pane:pane_id())
+    .. ' excluded=' .. tostring(excluded))
+  pcall(function()
+    refresh_status(window, pane)
+  end)
+end)
+
+-- Mouse wheel while syncing: scroll the scrollback of all target panes
+-- together, with the same rules as typing (synced tab, not zoomed, hovered
+-- pane not excluded). Panes running a full-screen program (less, vim, top:
+-- the alternate screen) have no scrollback and are skipped; when the mouse
+-- is over one, WezTerm handles the wheel there itself (arrow keys / mouse
+-- reporting) and this binding is not used, so that pane scrolls alone.
+local sync_wheel = wezterm.action_callback(function(window, pane)
+  local targets = { pane }
+  local ok, result = pcall(sync_targets, window, pane)
+  if ok and result then
+    targets = result
+  else
+    wezterm.log_error('sync wheel: target lookup failed - ' .. tostring(result))
+  end
+  for _, p in ipairs(targets) do
+    local hovered = p:pane_id() == pane:pane_id()
+    if hovered or not p:is_alt_screen_active() then
+      local sent, err = pcall(function()
+        window:perform_action(action.ScrollByCurrentEventWheelDelta, p)
+      end)
+      if not sent then
+        wezterm.log_error('sync wheel: scroll failed - pane=' .. tostring(p:pane_id()) .. ' error=' .. tostring(err))
+      end
+    end
+  end
+end)
+
+
+-- --- 3. MOVE PANES BETWEEN TABS (tmux join-pane / break-pane) ---
+-- CMD+SHIFT+J opens a picker:
+--   * "Move the current pane out to a new tab"   (break-pane)
+--   * "Move the current pane to a new window"
+--   * "Move the current pane to Window N (new tab)", one per other window
+--   * every other pane of ALL windows, listed by tab: pick one, then pick a
+--     side (right / below / left / above) and it is moved next to the current
+--     pane (join-pane). Panes of the current tab are listed too, so the same
+--     picker rearranges splits inside a tab.
+-- WezTerm's Lua API cannot re-parent a pane into a split, so the move runs
+-- `wezterm cli split-pane --move-pane-id` / `move-pane-to-new-tab`. The CLI
+-- is pointed at THIS GUI process's own socket (gui-sock-<pid>): several
+-- wezterm-gui processes may run at once (e.g. one started by a helper tool),
+-- and the default socket can belong to another one, whose pane ids differ.
+-- The CLI runs as a background process so the GUI never blocks on it; its
+-- stderr goes to <runtime dir>/pane-move-error.log (empty = last move ok).
+
+local function wezterm_runtime_dir()
+  local xdg = os.getenv('XDG_RUNTIME_DIR')
+  if xdg and xdg ~= '' then
+    return xdg .. '/wezterm'
+  end
+  return wezterm.home_dir .. '/.local/share/wezterm'
+end
+
+local function shell_quote(s)
+  return "'" .. (tostring(s):gsub("'", "'\\''")) .. "'"
+end
+
+-- "WEZTERM_UNIX_SOCKET=<own gui socket> " ('' when it cannot be found)
+local function pane_cli_env()
+  local dir = wezterm_runtime_dir()
+  local env = ''
+  local ok, pid = pcall(function()
+    return wezterm.procinfo.pid()
+  end)
+  if ok and pid then
+    local sock = dir .. '/gui-sock-' .. tostring(pid)
+    if #wezterm.glob(sock) > 0 then
+      env = 'WEZTERM_UNIX_SOCKET=' .. shell_quote(sock) .. ' '
+    else
+      wezterm.log_warn('pane move: own GUI socket not found (' .. sock .. '), using the default socket')
+    end
+  end
+  return env
+end
+
+-- One `wezterm cli <args>` command line, quoted, without redirections
+local function pane_cli_command(args)
+  local parts = { shell_quote(wezterm.executable_dir .. '/wezterm'), 'cli' }
+  for _, a in ipairs(args) do
+    table.insert(parts, shell_quote(a))
+  end
+  return table.concat(parts, ' ')
+end
+
+local function pane_move_run(args, what)
+  local dir = wezterm_runtime_dir()
+  local cmd = pane_cli_env() .. pane_cli_command(args)
+    .. ' >/dev/null 2>' .. shell_quote(dir .. '/pane-move-error.log')
+  wezterm.log_info('pane move: ' .. what .. ' - running: ' .. cmd)
+  wezterm.background_child_process { '/bin/sh', '-c', cmd }
+end
+
+-- "~/Downloads/x" from the pane's cwd (OSC 7), '' when unknown.
+local function pane_short_cwd(p)
+  local ok, path = pcall(function()
+    local cwd = p:get_current_working_dir()
+    if not cwd then
+      return ''
+    end
+    if type(cwd) == 'string' then
+      return (cwd:gsub('^file://[^/]*', ''))
+    end
+    return cwd.file_path or ''
+  end)
+  if not ok or not path then
+    return ''
+  end
+  local home = wezterm.home_dir
+  if path:sub(1, #home) == home then
+    path = '~' .. path:sub(#home + 1)
+  end
+  return path
+end
+
+local function fit(text, width)
+  return wezterm.pad_right(wezterm.truncate_right(text or '', width), width)
+end
+
+local PANE_MOVE_SIDES = {
+  { id = 'right', label = '→  Right of the current pane' },
+  { id = 'bottom', label = '↓  Below the current pane' },
+  { id = 'left', label = '←  Left of the current pane' },
+  { id = 'top', label = '↑  Above the current pane' },
+}
+
+local function pane_move_side_selector(target_id, source_id)
+  return action.InputSelector {
+    title = '← Bring the pane here: on which side of this pane?',
+    choices = PANE_MOVE_SIDES,
+    action = wezterm.action_callback(function(_, _, id, label)
+      if not id and not label then
+        return -- cancelled
+      end
+      pane_move_run(
+        { 'split-pane', '--pane-id', tostring(target_id), '--move-pane-id', tostring(source_id), '--' .. id },
+        'join pane=' .. tostring(source_id) .. ' next to pane=' .. tostring(target_id) .. ' side=' .. id)
+    end),
+  }
+end
+
+-- Short name for a window in the picker: "Window 2 · <active tab title>",
+-- plus the workspace when it differs from the current window's.
+local function window_label(index, mw, current_workspace)
+  local text = 'Window ' .. tostring(index)
+  local ok, title = pcall(function()
+    return tab_label(mw:active_tab())
+  end)
+  if ok and title and title ~= '' then
+    text = text .. ' · ' .. title
+  end
+  local ws = mw:get_workspace()
+  if ws and ws ~= current_workspace then
+    text = text .. ' [' .. ws .. ']'
+  end
+  return text
+end
+
+-- Row prefixes that say which pane moves: "→ SEND" rows move the pane the
+-- shortcut was pressed in away; "← BRING" rows move the listed pane next to it.
+local PANE_MOVE_SEND = '→ SEND   this pane  ▸  '
+local PANE_MOVE_BRING = '← BRING  here  ◂  '
+local PANE_MOVE_LAYOUT = '⊞ LAYOUT this tab  ▸  '
+-- Layout engine, defined further down (after the pane mover)
+local pane_layout_apply
+local PANE_LAYOUTS
+
+local pane_move_picker = wezterm.action_callback(function(window, pane)
+  local ok, err = pcall(function()
+    local current_id = pane:pane_id()
+    local current_tab = pane:tab()
+    local current_mw = window:mux_window()
+    local current_window_id = current_mw:window_id()
+    local current_workspace = current_mw:get_workspace()
+    local base = config.tab_and_split_indices_are_zero_based and 0 or 1
+
+    local window_pane_count = 0
+    for _, tab in ipairs(current_mw:tabs()) do
+      window_pane_count = window_pane_count + #tab:panes()
+    end
+
+    local actions = {}   -- what to do with the current pane
+    local here = {}      -- panes of other tabs in this window
+    local same_tab = {}  -- panes of the current tab
+    local elsewhere = {} -- panes of other windows
+
+    -- Gather row: only when there are tabs to the right of this one
+    local tabs_right = 0
+    local passed = false
+    for _, t in ipairs(current_mw:tabs()) do
+      if passed then
+        tabs_right = tabs_right + 1
+      elseif current_tab and t:tab_id() == current_tab:tab_id() then
+        passed = true
+      end
+    end
+    if tabs_right > 0 then
+      table.insert(actions, {
+        id = 'gather',
+        label = PANE_MOVE_BRING .. 'all ' .. tostring(tabs_right) .. ' tab(s) on the right (auto layout)',
+      })
+    end
+    if current_tab and #current_tab:panes() > 1 then
+      table.insert(actions, { id = 'new-tab', label = PANE_MOVE_SEND .. 'to a new tab' })
+    end
+    if window_pane_count > 1 then
+      table.insert(actions, { id = 'new-window', label = PANE_MOVE_SEND .. 'to a new window' })
+    end
+
+    for widx, mw in ipairs(mux.all_windows()) do
+      local is_current_window = mw:window_id() == current_window_id
+      local wlabel = window_label(widx, mw, current_workspace)
+      if not is_current_window then
+        table.insert(actions, {
+          id = 'win:' .. tostring(mw:window_id()),
+          label = PANE_MOVE_SEND .. 'to ' .. wlabel .. ' (as a new tab)',
+        })
+      end
+      for tidx, tab in ipairs(mw:tabs()) do
+        local is_current_tab = current_tab and tab:tab_id() == current_tab:tab_id()
+        local tab_text = 'Tab ' .. tostring(tidx - 1 + base) .. ' · ' .. tab_label(tab)
+        local where
+        if is_current_tab then
+          where = 'This tab'
+        elseif is_current_window then
+          where = tab_text
+        else
+          where = 'Win ' .. tostring(widx) .. ' · ' .. tab_text
+        end
+        for _, p in ipairs(tab:panes()) do
+          if p:pane_id() ~= current_id then
+            local choice = {
+              id = tostring(p:pane_id()),
+              label = PANE_MOVE_BRING .. fit(where, 34) .. '  ' .. fit(p:get_title(), 18) .. '  ' .. pane_short_cwd(p),
+            }
+            if is_current_tab then
+              table.insert(same_tab, choice)
+            elseif is_current_window then
+              table.insert(here, choice)
+            else
+              table.insert(elsewhere, choice)
+            end
+          end
+        end
+      end
+    end
+
+    -- Order: actions on the current pane, then panes to bring here
+    -- (other tabs of this window, this tab, other windows).
+    local choices = {}
+    local layouts = {}
+    if current_tab and #current_tab:panes() > 1 then
+      for _, l in ipairs(PANE_LAYOUTS) do
+        table.insert(layouts, { id = 'layout:' .. l.id, label = PANE_MOVE_LAYOUT .. l.label })
+      end
+    end
+    for _, list in ipairs({ actions, layouts, here, same_tab, elsewhere }) do
+      for _, c in ipairs(list) do
+        table.insert(choices, c)
+      end
+    end
+
+    if #choices == 0 then
+      status_notice(window, 'There is no other pane or window to move to')
+      wezterm.log_info('pane move: nothing to move - pane=' .. tostring(current_id))
+      return
+    end
+
+    window:perform_action(action.InputSelector {
+      title = 'Move panes:  → send this pane away   ← bring a pane here',
+      description = '→ SEND rows move THIS pane (where you pressed the shortcut). '
+        .. '← BRING rows move the listed pane next to this one. '
+        .. '⊞ LAYOUT rows rearrange the panes of this tab. Enter to pick, Esc to cancel',
+      -- Type to filter right away (e.g. "send", "bring", a tab, title or folder)
+      fuzzy = true,
+      fuzzy_description = 'Filter (send / bring / layout / tab / title / folder): ',
+      choices = choices,
+      action = wezterm.action_callback(function(win, p, id, label)
+        if not id and not label then
+          return -- cancelled
+        end
+        if id == 'gather' then
+          pane_layout_apply(win, p, 'two_columns', true)
+          return
+        end
+        local layout_kind = id:match('^layout:(.+)$')
+        if layout_kind then
+          pane_layout_apply(win, p, layout_kind, false)
+          return
+        end
+        if id == 'new-tab' then
+          pane_move_run({ 'move-pane-to-new-tab', '--pane-id', tostring(current_id) },
+            'break pane=' .. tostring(current_id) .. ' to a new tab')
+          return
+        end
+        if id == 'new-window' then
+          pane_move_run({ 'move-pane-to-new-tab', '--pane-id', tostring(current_id), '--new-window' },
+            'move pane=' .. tostring(current_id) .. ' to a new window')
+          return
+        end
+        local target_window = id:match('^win:(%d+)$')
+        if target_window then
+          pane_move_run({ 'move-pane-to-new-tab', '--pane-id', tostring(current_id), '--window-id', target_window },
+            'move pane=' .. tostring(current_id) .. ' to window=' .. target_window)
+          return
+        end
+        win:perform_action(pane_move_side_selector(current_id, id), p)
+      end),
+    }, pane)
+  end)
+  if not ok then
+    wezterm.log_error('pane move: picker failed - ' .. tostring(err))
+  end
+end)
+
+-- --- Pane layouts (gather tabs / re-layout this tab) ---
+-- Every layout is a list of GROUPS along an outer direction:
+--   outer = 'columns': groups are columns side by side, panes stacked inside
+--   outer = 'rows':    groups are rows on top of each other, panes side by side
+-- The focused pane comes first; then the tab's other panes (left-to-right,
+-- top-to-bottom); for "gather", then the panes of the tabs on the right.
+-- Build steps (wezterm cli, see pane_move_run): the tab's other panes are
+-- first sent to new tabs so the rebuild starts from one pane and the sizes
+-- come out even; then each group head is split off the previous head, then
+-- each group is filled. A split's --percent is the NEW pane's share, so
+-- "remaining / (remaining + 1)" gives equal sizes. All steps run as ONE
+-- background shell script (sequential, stops at the first failure, stderr in
+-- pane-move-error.log), so the GUI never blocks. Emptied tabs close by
+-- themselves.
+PANE_LAYOUTS = {
+  { id = 'two_columns', label = 'Two columns (auto: 3 → 1+2, 4 → 2×2, 5 → 2+3)' },
+  { id = 'side_by_side', label = 'Side by side (equal-width columns)' },
+  { id = 'stacked', label = 'Stacked (equal-height rows)' },
+  { id = 'grid', label = 'Grid (as square as possible)' },
+  { id = 'main_left', label = 'Main on the left (focused pane), others stacked right' },
+  { id = 'main_top', label = 'Main on top (focused pane), others side by side below' },
+  { id = 'disband', label = 'Disband: every other pane to its own tab (next to this one)' },
+}
+
+-- order = pane ids, focused first. Returns outer direction and groups.
+local function pane_layout_groups(kind, order)
+  local n = #order
+  local function slice(from, to)
+    local t = {}
+    for i = from, to do
+      table.insert(t, order[i])
+    end
+    return t
+  end
+  if kind == 'two_columns' then
+    local left = math.floor(n / 2)
+    return 'columns', { slice(1, left), slice(left + 1, n) }
+  elseif kind == 'side_by_side' then
+    return 'rows', { slice(1, n) }
+  elseif kind == 'stacked' then
+    return 'columns', { slice(1, n) }
+  elseif kind == 'grid' then
+    local cols = math.ceil(math.sqrt(n))
+    local groups = {}
+    for i = 1, n, cols do
+      table.insert(groups, slice(i, math.min(i + cols - 1, n)))
+    end
+    return 'rows', groups
+  elseif kind == 'main_left' then
+    return 'columns', { slice(1, 1), slice(2, n) }
+  elseif kind == 'main_top' then
+    return 'rows', { slice(1, 1), slice(2, n) }
+  end
+  error('unknown layout ' .. tostring(kind))
+end
+
+-- Chain splits so the listed panes share one row/column equally
+local function pane_layout_chain(cmds, ids, dir)
+  for i = 2, #ids do
+    local remaining = #ids - i + 1 -- panes still to place, this one included
+    local percent = math.floor(remaining / (remaining + 1) * 100 + 0.5)
+    table.insert(cmds, { 'split-pane', '--pane-id', tostring(ids[i - 1]),
+      '--move-pane-id', tostring(ids[i]), dir, '--percent', tostring(percent) })
+  end
+end
+
+local function sorted_tab_pane_ids(tab, skip_id)
+  local infos = tab:panes_with_info()
+  table.sort(infos, function(a, b)
+    if a.left ~= b.left then
+      return a.left < b.left
+    end
+    return a.top < b.top
+  end)
+  local ids = {}
+  for _, info in ipairs(infos) do
+    local id = info.pane:pane_id()
+    if id ~= skip_id then
+      table.insert(ids, id)
+    end
+  end
+  return ids
+end
+
+-- Run `wezterm cli` steps as ONE background script (sequential, stops at
+-- the first failure, stderr in pane-move-error.log)
+local function pane_cli_script(cmds, what)
+  local env = pane_cli_env()
+  local lines = { 'set -e' }
+  for _, c in ipairs(cmds) do
+    table.insert(lines, env .. pane_cli_command(c) .. ' >/dev/null')
+  end
+  local log = shell_quote(wezterm_runtime_dir() .. '/pane-move-error.log')
+  local script = '{ ' .. table.concat(lines, '\n') .. '\n} 2>' .. log
+  wezterm.log_info(what .. ' - running script:\n' .. script)
+  wezterm.background_child_process { '/bin/sh', '-c', script }
+end
+
+-- Disband: every pane of the tab except the focused one goes to its own tab.
+-- The CLI appends new tabs at the end of the window, so once the moves have
+-- landed (polled, the script runs in the background) the new tabs are moved
+-- right after this tab, in pane order (left-to-right, top-to-bottom), and
+-- this tab is activated again. "Gather tabs on the right" undoes it.
+local function pane_disband_reorder(window, tab_id, ids, attempt)
+  local ok, err = pcall(function()
+    local infos = window:mux_window():tabs_with_info()
+    local order = {}      -- simulated tab order (tab ids)
+    local tab_of = {}     -- pane id -> tab id
+    local home_index = nil
+    for i, info in ipairs(infos) do
+      local tid = info.tab:tab_id()
+      table.insert(order, tid)
+      if tid == tab_id then
+        home_index = i
+      end
+      for _, p in ipairs(info.tab:panes()) do
+        tab_of[p:pane_id()] = tid
+      end
+    end
+    if not home_index then
+      wezterm.log_warn('pane disband: source tab is gone, tabs not reordered - tab=' .. tostring(tab_id))
+      return
+    end
+    for _, id in ipairs(ids) do
+      local tid = tab_of[id]
+      if tid == nil or tid == tab_id then
+        if attempt >= 30 then
+          wezterm.log_warn('pane disband: moves not finished after 3s, tabs not reordered - pane='
+            .. tostring(id) .. ' (see pane-move-error.log)')
+          return
+        end
+        wezterm.time.call_after(0.1, function()
+          pane_disband_reorder(window, tab_id, ids, attempt + 1)
+        end)
+        return
+      end
+    end
+    local pane = window:active_pane()
+    for k, id in ipairs(ids) do
+      local tid = tab_of[id]
+      local from = nil
+      for i, t in ipairs(order) do
+        if t == tid then
+          from = i
+        end
+      end
+      local to = home_index + k
+      if from ~= to then
+        table.remove(order, from)
+        table.insert(order, to, tid)
+        window:perform_action(action.ActivateTab(from - 1), pane)
+        window:perform_action(action.MoveTab(to - 1), pane)
+      end
+    end
+    window:perform_action(action.ActivateTab(home_index - 1), pane)
+    wezterm.log_info('pane disband: tabs placed after tab index ' .. tostring(home_index - 1)
+      .. ' - panes=' .. tostring(#ids) .. ' polls=' .. tostring(attempt))
+  end)
+  if not ok then
+    wezterm.log_error('pane disband: reorder failed - ' .. tostring(err))
+  end
+end
+
+-- Lay out the active tab as `kind`; with gather_right, first pull in every
+-- pane of the tabs to the right of it (same window).
+pane_layout_apply = function(window, pane, kind, gather_right)
+  local ok, err = pcall(function()
+    local anchor = pane:pane_id()
+    local active = window:active_tab()
+    if not active then
+      wezterm.log_warn('pane layout: no active tab')
+      return
+    end
+    local own_extra = sorted_tab_pane_ids(active, anchor)
+    local right = {}
+    local right_tabs = 0
+    if gather_right then
+      local seen_active = false
+      for _, info in ipairs(window:mux_window():tabs_with_info()) do
+        if seen_active then
+          right_tabs = right_tabs + 1
+          for _, id in ipairs(sorted_tab_pane_ids(info.tab, nil)) do
+            table.insert(right, id)
+          end
+        elseif info.tab:tab_id() == active:tab_id() then
+          seen_active = true
+        end
+      end
+    end
+    local order = { anchor }
+    for _, id in ipairs(own_extra) do
+      table.insert(order, id)
+    end
+    for _, id in ipairs(right) do
+      table.insert(order, id)
+    end
+    local n = #order
+    wezterm.log_info('pane layout: start - kind=' .. tostring(kind) .. ' gather=' .. tostring(gather_right)
+      .. ' window=' .. tostring(window:window_id()) .. ' tab=' .. tostring(active:tab_id())
+      .. ' anchor=' .. tostring(anchor) .. ' own_extra=' .. tostring(#own_extra)
+      .. ' right_tabs=' .. tostring(right_tabs) .. ' panes=' .. tostring(n))
+    if n < 2 then
+      if gather_right then
+        status_notice(window, 'No tabs on the right to gather')
+      else
+        status_notice(window, 'This tab has only one pane')
+      end
+      return
+    end
+
+    if kind == 'disband' then
+      local cmds = {}
+      for _, id in ipairs(own_extra) do
+        table.insert(cmds, { 'move-pane-to-new-tab', '--pane-id', tostring(id) })
+      end
+      pane_cli_script(cmds, 'pane disband: ' .. tostring(#own_extra) .. ' pane(s) to new tabs')
+      local tab_id = active:tab_id()
+      wezterm.time.call_after(0.1, function()
+        pane_disband_reorder(window, tab_id, own_extra, 1)
+      end)
+      return
+    end
+
+    local outer, groups = pane_layout_groups(kind, order)
+    local outer_dir, inner_dir = '--right', '--bottom'
+    if outer == 'rows' then
+      outer_dir, inner_dir = '--bottom', '--right'
+    end
+    local cmds = {}
+    for _, id in ipairs(own_extra) do
+      table.insert(cmds, { 'move-pane-to-new-tab', '--pane-id', tostring(id) })
+    end
+    local heads = {}
+    for _, g in ipairs(groups) do
+      table.insert(heads, g[1])
+    end
+    pane_layout_chain(cmds, heads, outer_dir)
+    for _, g in ipairs(groups) do
+      pane_layout_chain(cmds, g, inner_dir)
+    end
+    table.insert(cmds, { 'activate-pane', '--pane-id', tostring(anchor) })
+
+    local sizes = {}
+    for _, g in ipairs(groups) do
+      table.insert(sizes, tostring(#g))
+    end
+    wezterm.log_info('pane layout: ' .. outer .. '=' .. table.concat(sizes, '+') .. ' steps=' .. tostring(#cmds))
+    pane_cli_script(cmds, 'pane layout: ' .. tostring(kind))
+  end)
+  if not ok then
+    wezterm.log_error('pane layout: failed - kind=' .. tostring(kind) .. ' error=' .. tostring(err))
+  end
+end
+
+local pane_gather_right = wezterm.action_callback(function(window, pane)
+  pane_layout_apply(window, pane, 'two_columns', true)
+end)
+
+-- "Change the layout of this tab" picker (an overlay, so it works under sync)
+local pane_layout_picker = wezterm.action_callback(function(window, pane)
+  local choices = {}
+  for _, l in ipairs(PANE_LAYOUTS) do
+    table.insert(choices, { id = l.id, label = l.label })
+  end
+  window:perform_action(action.InputSelector {
+    title = 'Layout of this tab (focused pane first)',
+    fuzzy = true,
+    fuzzy_description = 'Filter layouts: ',
+    choices = choices,
+    action = wezterm.action_callback(function(win, p, id, label)
+      if not id and not label then
+        return -- cancelled
+      end
+      pane_layout_apply(win, p, id, false)
+    end),
+  }, pane)
+end)
+
+
+-- --- 4. COMMAND PALETTE ENTRIES + SYNC-SAFE PICKER ---
+-- Entries start with a group name ("Sync:", "Pane:") so typing it lists the
+-- group together (the palette has no sections).
+local function own_palette_head()
+  return {
+    { brief = 'Sync: input on/off for this tab', icon = 'md_sync', action = sync_toggle },
+    { brief = 'Sync: exclude / include this pane', icon = 'md_eye_off_outline', action = sync_exclude_toggle },
+    { brief = 'Pane: move (bring here / to a new tab / window)', icon = 'md_swap_horizontal', action = pane_move_picker },
+  }
+end
+
+local function own_palette_tail()
+  return {
+    -- Pane rotation: no key binding, plain actions (work while syncing too)
+    { brief = 'Pane: rotate clockwise', icon = 'md_rotate_right', action = action.RotatePanes 'Clockwise' },
+    { brief = 'Pane: rotate counter-clockwise', icon = 'md_rotate_left', action = action.RotatePanes 'CounterClockwise' },
+    { brief = 'Pane: gather tabs on the right here (auto layout)', icon = 'md_view_grid_plus', action = pane_gather_right },
+    { brief = 'Pane: disband this tab (every other pane to its own tab)', icon = 'md_tab_plus',
+      action = wezterm.action_callback(function(window, pane)
+        pane_layout_apply(window, pane, 'disband', false)
+      end) },
+    { brief = 'Pane: change layout of this tab…', icon = 'md_view_dashboard_outline', action = pane_layout_picker },
+  }
+end
+
+-- Swapping uses WezTerm's pane picker, a modal like the palette itself, so it
+-- cannot be typed into while sync is on: palette only, not the sync picker.
+local function own_palette_only()
+  return {
+    { brief = 'Pane: swap with another pane (pick it)', icon = 'md_swap_horizontal_bold',
+      action = action.PaneSelect { mode = 'SwapWithActive' } },
+    { brief = 'Pane: swap with another pane, keep focus here', icon = 'md_swap_horizontal_variant',
+      action = action.PaneSelect { mode = 'SwapWithActiveKeepFocus' } },
+  }
+end
+
+-- WezTerm commands offered in the sync-safe picker next to the palette entries
+local SYNC_PICKER_BUILTINS = {
+  { 'Pane: split right', 'md_arrow_split_vertical', action.SplitHorizontal { domain = 'CurrentPaneDomain' } },
+  { 'Pane: split down', 'md_arrow_split_horizontal', action.SplitVertical { domain = 'CurrentPaneDomain' } },
+  { 'Pane: zoom / unzoom', 'md_magnify_plus_outline', action.TogglePaneZoomState },
+  { 'Pane: close', 'md_close_box_outline', action.CloseCurrentPane { confirm = true } },
+  { 'Tab: new tab', 'md_tab_plus', action.SpawnTab 'CurrentPaneDomain' },
+  { 'Tab: navigator', 'md_tab', action.ShowTabNavigator },
+  { 'Tools: launcher', 'md_rocket_launch', action.ShowLauncher },
+  { 'Find: search scrollback', 'md_text_search', action.Search 'CurrentSelectionOrEmptyString' },
+  { 'Find: quick select (hash, path, URL...)', 'md_cursor_default_click', action.QuickSelect },
+  { 'Scrollback: copy mode', 'md_select', action.ActivateCopyMode },
+  { 'Scrollback: clear', 'md_delete_sweep', action.ClearScrollback 'ScrollbackAndViewport' },
+  { 'Font: bigger', 'md_format_font_size_increase', action.IncreaseFontSize },
+  { 'Font: smaller', 'md_format_font_size_decrease', action.DecreaseFontSize },
+  { 'Font: reset size', 'md_format_size', action.ResetFontSize },
+  { 'Window: full screen on/off', 'md_fullscreen', action.ToggleFullScreen },
+  { 'Config: reload', 'md_reload', action.ReloadConfiguration },
+  { 'Config: debug overlay (Lua REPL)', 'md_bug', action.ShowDebugOverlay },
+}
+
+-- Sync-safe command picker. While sync input is on, every key is bound in the
+-- sync key table, and WezTerm checks key bindings BEFORE the command palette
+-- (a modal, not a pane) sees a key, so the palette cannot be typed into. The
+-- palette's closing is invisible to Lua, so sync cannot be paused around it.
+-- Instead, while the sync table is active, the palette key opens this picker:
+-- an InputSelector is an overlay pane, which sync already sends keys to alone.
+-- It lists the palette entries plus a selection of WezTerm's own commands.
+local function make_command_palette_or_picker(palette_entries)
+  local sync_picker_entries = {}
+  for _, e in ipairs(palette_entries) do
+    table.insert(sync_picker_entries, { brief = e.brief, icon = e.icon, action = e.action })
+  end
+  for _, e in ipairs(SYNC_PICKER_BUILTINS) do
+    table.insert(sync_picker_entries, { brief = e[1], icon = e[2], action = e[3] })
+  end
+
+  local sync_picker_choices = {}
+  for i, e in ipairs(sync_picker_entries) do
+    local icon = ''
+    pcall(function()
+      icon = (wezterm.nerdfonts[e.icon] or '') .. '  '
+    end)
+    table.insert(sync_picker_choices, { id = tostring(i), label = icon .. e.brief })
+  end
+
+  return wezterm.action_callback(function(window, pane)
+    if window:active_key_table() ~= SYNC_TABLE then
+      window:perform_action(action.ActivateCommandPalette, pane)
+      return
+    end
+    wezterm.log_info('command picker: sync key table active, opening sync-safe picker - window='
+      .. tostring(window:window_id()))
+    window:perform_action(action.InputSelector {
+      title = 'Commands (sync is on)',
+      description = 'Sync is on: this list replaces the command palette. Type to filter, Enter to run, Esc to close',
+      fuzzy = true,
+      choices = sync_picker_choices,
+      action = wezterm.action_callback(function(win, p, id, label)
+        if not id then
+          return -- cancelled
+        end
+        local entry = sync_picker_entries[tonumber(id)]
+        if not entry then
+          wezterm.log_error('command picker: unknown choice id=' .. tostring(id))
+          return
+        end
+        wezterm.log_info('command picker: running "' .. entry.brief .. '" pane=' .. tostring(p:pane_id()))
+        local ok, err = pcall(function()
+          win:perform_action(entry.action, p)
+        end)
+        if not ok then
+          wezterm.log_error('command picker: action failed - "' .. entry.brief .. '" error=' .. tostring(err))
+        end
+      end),
+    }, pane)
+  end)
+end
+
+-- --- 5. PUBLIC API ---
+
+-- Default options; every key can be overridden in apply_to_config(config, opts)
+local DEFAULTS = {
+  sync_toggle_key = { key = 'E', mods = 'CMD|SHIFT' },
+  sync_exclude_key = { key = 'X', mods = 'CMD|SHIFT' },
+  pane_move_key = { key = 'J', mods = 'CMD|SHIFT' },
+  -- Existing binding of this key is pointed at the sync-safe palette/picker;
+  -- it is added when the config has none.
+  command_palette_key = { key = 'P', mods = 'CMD|SHIFT' },
+  -- Mouse wheel scrolls all synced panes together
+  sync_mouse_wheel = true,
+  -- Register 'augment-command-palette' with the plugin's entries plus
+  -- extra_palette_entries (false: build the palette yourself, see
+  -- M.palette_entries)
+  command_palette = true,
+  extra_palette_entries = {},
+  -- Dim inactive panes so the focused one stands out (WezTerm's default is
+  -- saturation 0.9 / brightness 0.8); false leaves config.inactive_pane_hsb
+  inactive_pane_hsb = { saturation = 0.7, brightness = 0.65 },
+  -- function(window, pane): redraw your right status now (optional)
+  refresh_status = nil,
+}
+
+local function merged_opts(opts)
+  local o = {}
+  for k, v in pairs(DEFAULTS) do
+    o[k] = v
+  end
+  for k, v in pairs(opts or {}) do
+    o[k] = v
+  end
+  return o
+end
+
+-- Every palette entry of the plugin, with `extra` (your own entries) placed
+-- between the Sync/Pane-move entries and the pane tools.
+function M.palette_entries(extra)
+  local list = {}
+  for _, group in ipairs({ own_palette_head(), extra or {}, own_palette_tail() }) do
+    for _, e in ipairs(group) do
+      table.insert(list, e)
+    end
+  end
+  return list
+end
+
+-- Palette-only entries (modal pickers that cannot be used while syncing)
+function M.palette_only_entries()
+  return own_palette_only()
+end
+
+function M.apply_to_config(c, opts)
+  config = c
+  local o = merged_opts(opts)
+  refresh_status_fn = o.refresh_status
+  wezterm.log_info('panes-in-sync: applying - sync=' .. o.sync_toggle_key.mods .. '+' .. o.sync_toggle_key.key
+    .. ' exclude=' .. o.sync_exclude_key.mods .. '+' .. o.sync_exclude_key.key
+    .. ' move=' .. o.pane_move_key.mods .. '+' .. o.pane_move_key.key
+    .. ' palette=' .. tostring(o.command_palette)
+    .. ' extra_entries=' .. tostring(#(o.extra_palette_entries or {})))
+
+  config.keys = config.keys or {}
+  table.insert(config.keys, { key = o.sync_toggle_key.key, mods = o.sync_toggle_key.mods, action = sync_toggle })
+  table.insert(config.keys, { key = o.sync_exclude_key.key, mods = o.sync_exclude_key.mods, action = sync_exclude_toggle })
+  table.insert(config.keys, { key = o.pane_move_key.key, mods = o.pane_move_key.mods, action = pane_move_picker })
+
+  if o.sync_mouse_wheel then
+    -- Added to the default mouse bindings, which stay in place
+    config.mouse_bindings = config.mouse_bindings or {}
+    table.insert(config.mouse_bindings, { event = { Down = { streak = 1, button = { WheelUp = 1 } } }, mods = 'NONE', action = sync_wheel })
+    table.insert(config.mouse_bindings, { event = { Down = { streak = 1, button = { WheelDown = 1 } } }, mods = 'NONE', action = sync_wheel })
+  end
+
+  if o.inactive_pane_hsb then
+    config.inactive_pane_hsb = o.inactive_pane_hsb
+  end
+
+  local entries = M.palette_entries(o.extra_palette_entries)
+  if o.command_palette then
+    local all = {}
+    for _, e in ipairs(entries) do
+      table.insert(all, e)
+    end
+    for _, e in ipairs(own_palette_only()) do
+      table.insert(all, e)
+    end
+    wezterm.on('augment-command-palette', function(window, pane)
+      return all
+    end)
+  end
+
+  -- Point the command palette key at the picker-aware callback
+  local picker = make_command_palette_or_picker(entries)
+  local found = false
+  for _, k in ipairs(config.keys) do
+    if k.key == o.command_palette_key.key and k.mods == o.command_palette_key.mods then
+      k.action = picker
+      found = true
+    end
+  end
+  if not found then
+    table.insert(config.keys, { key = o.command_palette_key.key, mods = o.command_palette_key.mods, action = picker })
+  end
+
+  -- Sync-input key table, built from the final config.keys (your own
+  -- SendString / paste bindings are mirrored too), so call this last
+  config.key_tables = config.key_tables or {}
+  config.key_tables[SYNC_TABLE] = sync_key_table(config.keys)
+end
+
+-- Follow tab switches (window border, split color, key table). Call from
+-- your 'update-right-status' handler.
+function M.reconcile(window, pane)
+  local ok, err = pcall(function()
+    sync_reconcile(window, pane)
+  end)
+  if not ok then
+    wezterm.log_error('sync reconcile failed - ' .. tostring(err))
+  end
+end
+
+-- Format cells for the right status: the current notice and the SYNC badge
+-- (empty list when neither applies). Put them in front of your own cells.
+function M.status_cells(window, pane)
+  local cells = {}
+  local notice = status_notices[window:window_id()]
+  if notice then
+    for _, c in ipairs({
+      { Background = { AnsiColor = 'Olive' } },
+      { Foreground = { AnsiColor = 'Black' } },
+      { Attribute = { Intensity = 'Bold' } },
+      { Text = ' ' .. wezterm.nerdfonts.md_information_outline .. ' ' .. notice.text .. ' ' },
+      'ResetAttributes',
+      { Text = ' ' },
+    }) do
+      table.insert(cells, c)
+    end
+  end
+  local active_tab = window:active_tab()
+  local slot = active_tab and sync_tab_slot(active_tab:tab_id()) or nil
+  if slot then
+    for _, c in ipairs({
+      { Background = { AnsiColor = sync_color_entry(slot).name } },
+      { Foreground = { AnsiColor = 'Black' } },
+      { Attribute = { Intensity = 'Bold' } },
+      { Text = ' ' .. sync_status_text(window, pane) .. ' ' },
+      'ResetAttributes',
+      { Text = ' ' },
+    }) do
+      table.insert(cells, c)
+    end
+  end
+  return cells
+end
+
+-- "⟳ " cells in the session color for a synced tab, nil otherwise. Put them
+-- in front of your tab title in 'format-tab-title' (they take 2 cells).
+function M.tab_mark(tab_id)
+  local slot = sync_tab_slot(tab_id)
+  if not slot then
+    return nil
+  end
+  return {
+    { Foreground = { AnsiColor = sync_color_entry(slot).name } },
+    { Attribute = { Intensity = 'Bold' } },
+    { Text = '⟳ ' },
+    'ResetAttributes',
+  }
+end
+
+-- Call after window:set_config_overrides() (e.g. a light/dark toggle): the
+-- override change clears the key table stack and changes the palette, so the
+-- sync key table is re-pushed and excluded panes are re-tinted.
+function M.after_overrides_change(window)
+  local ok, err = pcall(function()
+    sync_reconcile(window, window:active_pane())
+  end)
+  if not ok then
+    wezterm.log_error('panes-in-sync: after_overrides_change failed - ' .. tostring(err))
+  end
+  wezterm.emit(REPAINT_EVENT, window)
+end
+
+-- Show a short message in the right status bar (via M.status_cells)
+M.notice = status_notice
+
+-- Actions, for your own key bindings or palette entries
+M.actions = {
+  sync_toggle = sync_toggle,
+  sync_exclude_toggle = sync_exclude_toggle,
+  pane_move = pane_move_picker,
+  gather_right = pane_gather_right,
+  layout_picker = pane_layout_picker,
+}
+
+-- Lay out the active tab: kind = two_columns | side_by_side | stacked | grid
+-- | main_left | main_top | disband; gather_right also pulls in the tabs on
+-- the right of the active tab
+M.apply_layout = function(window, pane, kind, gather_right)
+  pane_layout_apply(window, pane, kind, gather_right)
+end
+
+return M
