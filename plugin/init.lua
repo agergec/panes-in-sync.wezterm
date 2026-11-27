@@ -17,6 +17,9 @@
   • Status-bar notices (macOS blocks WezTerm's toast notifications).
   • Stronger dimming of inactive panes (optional).
 
+  Keyboard layout: option `layout` (auto-detect on macOS, presets
+  turkish_q_pc and us, or a custom table), see SYNC_LAYOUTS.
+
   Usage (wezterm.lua), AFTER config.keys is complete:
     local pis = require 'panes-in-sync'   -- or wezterm.plugin.require(url)
     pis.apply_to_config(config, {
@@ -118,16 +121,107 @@ end
 -- immediately; only the window border / status catch up on the next status
 -- tick (sync_reconcile, at most ~1s).
 --
--- Built for the macOS Turkish-QWERTY-PC layout. WezTerm matches a key three
--- times (physical, raw unmodified key, then the produced character), so a
+-- The characters to mirror depend on the keyboard layout (SYNC_LAYOUTS
+-- below, option `layout`). WezTerm matches a key three times (physical, raw
+-- unmodified key, then the produced character), so on Turkish-QWERTY-PC a
 -- binding like ","+SHIFT or "q"+ALT would hijack ";" or "@" in the raw pass.
 -- Modifier variants are therefore only bound for characters that are never
--- an unmodified key on this layout. Exception: the left-Option (Meta)
--- readline keys in step 4b; their right-Option characters (∫ ƒ ∂ ÷ ¬ ü ç ¥)
--- are then typed as Meta keys too, but only while a tab is synced.
+-- an unmodified key on that layout. Exception: the left-Option (Meta)
+-- readline keys (`meta`); their right-Option characters (∫ ƒ ∂ ÷ ¬ ü ç ¥ on
+-- Turkish) are then typed as Meta keys too, but only while a tab is synced.
 -- Keys NOT in the table (dead-key compositions such as "â", Cmd shortcuts)
 -- still reach the active pane only.
 local SYNC_TABLE = 'sync_panes'
+
+-- Keyboard layouts. Each preset lists what the sync key table binds:
+--   unshifted  characters typed without modifiers         -> bound with NONE
+--   capitals   ASCII capitals (WezTerm drops their SHIFT)   -> bound with NONE
+--   shifted    other Shift characters                      -> NONE and SHIFT
+--   physical   { key, mods, send } pinned in the physical pass, where WezTerm's
+--              own case folding would send the wrong character
+--   option     Option / AltGr characters                   -> NONE and ALT
+--   meta       left-Option (Meta) readline keys            -> ALT, sent as ALT
+-- A custom layout is a table with the same fields (missing fields = empty).
+local SYNC_LAYOUTS = {
+  -- macOS Turkish-QWERTY-PC
+  turkish_q_pc = {
+    unshifted = 'abcdefghijklmnopqrstuvwxyzçğıöşü0123456789"*-,.<',
+    capitals = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ',
+    shifted = "ÇĞÖŞÜİé!'^+%&/()=?_;:>",
+    -- Shift+i is "İ", but WezTerm folds a raw i+SHIFT to "I"; the physical
+    -- pass runs first, so pin the keys there: the i/İ key sits at the US
+    -- Quote position, the ı/I key at the US I position.
+    physical = {
+      { key = 'phys:Quote', mods = 'SHIFT', send = 'İ' },
+      { key = 'phys:I', mods = 'SHIFT', send = 'I' },
+    },
+    option = '@#$£€½{[]}\\|~`¨´',
+    -- Opt+B/F word back/forward, Opt+D delete word, Opt+. last argument,
+    -- Opt+U/L/C upper/lower/capitalize word, Opt+Y yank-pop. Not bound:
+    -- letters whose right-Option character is needed (q=@ e=€ t=₺ n=~ h=^
+    -- g=ğ o=ö ı=i).
+    meta = { 'b', 'f', 'd', '.', 'u', 'l', 'c', 'y' },
+  },
+  -- macOS US / ABC (ANSI). Option composes accented characters (å ∫ ç ...),
+  -- which are not mirrored; left Option works as Meta for the readline keys.
+  us = {
+    unshifted = "abcdefghijklmnopqrstuvwxyz0123456789`-=[]\\;',./",
+    capitals = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ',
+    shifted = '~!@#$%^&*()_+{}|:"<>?',
+    physical = {},
+    option = '',
+    meta = { 'b', 'f', 'd', '.', 'u', 'l', 'c', 'y' },
+  },
+}
+
+-- macOS input source id -> preset (option layout = 'auto')
+local SYNC_LAYOUT_BY_MACOS_ID = {
+  ['com.apple.keylayout.Turkish-QWERTY-PC'] = 'turkish_q_pc',
+  ['com.apple.keylayout.US'] = 'us',
+  ['com.apple.keylayout.ABC'] = 'us',
+}
+
+-- Current macOS keyboard layout id, nil when unknown / not macOS
+local function macos_layout_id()
+  if not wezterm.target_triple:find('apple') then
+    return nil
+  end
+  local ok, success, stdout, stderr = pcall(wezterm.run_child_process, {
+    '/usr/bin/defaults', 'read', 'com.apple.HIToolbox', 'AppleCurrentKeyboardLayoutInputSourceID',
+  })
+  if not ok or not success then
+    wezterm.log_warn('panes-in-sync: keyboard layout detection failed - '
+      .. tostring(ok and stderr or success))
+    return nil
+  end
+  return (stdout or ''):gsub('%s+$', '')
+end
+
+-- Resolve option `layout` ('auto', a preset name or a custom table) into a
+-- layout table; unknown / undetectable layouts fall back to 'us'.
+local function sync_resolve_layout(layout)
+  if type(layout) == 'table' then
+    wezterm.log_info('panes-in-sync: keyboard layout = custom table')
+    return layout
+  end
+  local name = layout or 'auto'
+  if name == 'auto' then
+    local id = macos_layout_id()
+    name = id and SYNC_LAYOUT_BY_MACOS_ID[id] or nil
+    if not name then
+      wezterm.log_warn('panes-in-sync: keyboard layout ' .. tostring(id)
+        .. ' has no preset, using "us". Set the `layout` option (a preset name or a custom table)')
+      name = 'us'
+    end
+    wezterm.log_info('panes-in-sync: keyboard layout auto-detected - id=' .. tostring(id) .. ' preset=' .. name)
+  end
+  local preset = SYNC_LAYOUTS[name]
+  if not preset then
+    wezterm.log_error('panes-in-sync: unknown keyboard layout "' .. tostring(name) .. '", using "us"')
+    return SYNC_LAYOUTS.us
+  end
+  return preset
+end
 
 -- Synced tab ids. Tab ids are never reused, so closed tabs need no cleanup.
 local function sync_tabs()
@@ -422,7 +516,7 @@ local function sync_broadcast(assignment)
   end)
 end
 
-local function sync_key_table(keys)
+local function sync_key_table(keys, layout)
   local t, seen = {}, {}
   local function add(key, mods, assignment)
     mods = mods or 'NONE'
@@ -458,24 +552,19 @@ local function sync_key_table(keys)
     end
   end
 
-  -- 2. Unmodified keys of the layout (letters, digits, Turkish letters, ...)
-  add_chars('abcdefghijklmnopqrstuvwxyzçğıöşü0123456789"*-,.<', { 'NONE' })
+  -- 2-4b. Characters of the keyboard layout (see SYNC_LAYOUTS)
+  -- 2. Unmodified keys (letters, digits, national letters, ...)
+  add_chars(layout.unshifted or '', { 'NONE' })
   -- 3. Shifted characters; ASCII capitals arrive without SHIFT in WezTerm
-  add_chars('ABCDEFGHIJKLMNOPQRSTUVWXYZ', { 'NONE' })
-  add_chars("ÇĞÖŞÜİé!'^+%&/()=?_;:>", { 'NONE', 'SHIFT' })
-  -- Shift+i is "İ", but WezTerm folds a raw i+SHIFT to "I"; the physical
-  -- pass runs first, so pin the keys there. Turkish-QWERTY-PC: the i/İ key
-  -- sits at the US Quote position, the ı/I key at the US I position.
-  add('phys:Quote', 'SHIFT', action.SendKey { key = 'İ' })
-  add('phys:I', 'SHIFT', action.SendKey { key = 'I' })
+  add_chars(layout.capitals or '', { 'NONE' })
+  add_chars(layout.shifted or '', { 'NONE', 'SHIFT' })
+  for _, ph in ipairs(layout.physical or {}) do
+    add(ph.key, ph.mods, action.SendKey { key = ph.send })
+  end
   -- 4. Option (AltGr) characters
-  add_chars('@#$£€½{[]}\\|~`¨´', { 'NONE', 'ALT' })
-  -- 4b. Left Option = Meta readline keys (left Option sends ESC+key on
-  --     macOS): Opt+B/F word back/forward, Opt+D delete word, Opt+. last
-  --     argument, Opt+U/L/C upper/lower/capitalize word, Opt+Y yank-pop.
-  --     Not bound: letters whose right-Option character is needed
-  --     (q=@ e=€ t=₺ n=~ h=^ g=ğ o=ö ı=i).
-  for _, ch in ipairs({ 'b', 'f', 'd', '.', 'u', 'l', 'c', 'y' }) do
+  add_chars(layout.option or '', { 'NONE', 'ALT' })
+  -- 4b. Left Option = Meta readline keys (left Option sends ESC+key on macOS)
+  for _, ch in ipairs(layout.meta or {}) do
     add(ch, 'ALT', action.SendKey { key = ch, mods = 'ALT' })
   end
 
@@ -1322,6 +1411,9 @@ end
 
 -- Default options; every key can be overridden in apply_to_config(config, opts)
 local DEFAULTS = {
+  -- Keyboard layout for sync input: 'auto' (detect on macOS, else 'us'),
+  -- a preset name ('turkish_q_pc', 'us') or a custom table (see SYNC_LAYOUTS)
+  layout = 'auto',
   sync_toggle_key = { key = 'E', mods = 'CMD|SHIFT' },
   sync_exclude_key = { key = 'X', mods = 'CMD|SHIFT' },
   pane_move_key = { key = 'J', mods = 'CMD|SHIFT' },
@@ -1374,7 +1466,8 @@ function M.apply_to_config(c, opts)
   config = c
   local o = merged_opts(opts)
   refresh_status_fn = o.refresh_status
-  wezterm.log_info('panes-in-sync: applying - sync=' .. o.sync_toggle_key.mods .. '+' .. o.sync_toggle_key.key
+  wezterm.log_info('panes-in-sync: applying - layout=' .. (type(o.layout) == 'table' and 'custom' or tostring(o.layout))
+    .. ' sync=' .. o.sync_toggle_key.mods .. '+' .. o.sync_toggle_key.key
     .. ' exclude=' .. o.sync_exclude_key.mods .. '+' .. o.sync_exclude_key.key
     .. ' move=' .. o.pane_move_key.mods .. '+' .. o.pane_move_key.key
     .. ' palette=' .. tostring(o.command_palette)
@@ -1426,7 +1519,7 @@ function M.apply_to_config(c, opts)
   -- Sync-input key table, built from the final config.keys (your own
   -- SendString / paste bindings are mirrored too), so call this last
   config.key_tables = config.key_tables or {}
-  config.key_tables[SYNC_TABLE] = sync_key_table(config.keys)
+  config.key_tables[SYNC_TABLE] = sync_key_table(config.keys, sync_resolve_layout(o.layout))
 end
 
 -- Follow tab switches (window border, split color, key table). Call from

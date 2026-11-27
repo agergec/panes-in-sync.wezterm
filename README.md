@@ -23,9 +23,10 @@ Synchronized input and pane management for [WezTerm](https://wezterm.org).
 - **Status-bar notices.** Short messages appear in the right status bar; macOS blocks WezTerm's toast notifications.
 - **Inactive-pane dimming**, so the focused pane stands out (optional).
 
-> **Keyboard layout:** the sync key list is currently built for the macOS
-> **Turkish-QWERTY-PC** layout. A `layout` option with presets (Turkish,
-> US, …) and auto-detection is planned.
+> **Keyboard layout:** sync has to know which characters your keyboard
+> types, so it comes with layout presets (`turkish_q_pc`, `us`). On macOS it
+> detects the active layout by itself. Other layouts can be added as a custom
+> table; see [Keyboard layouts](#keyboard-layouts).
 
 ## Install
 
@@ -86,6 +87,7 @@ The palette also has the layouts, gather, disband, pane rotation and swap.
 
 | Option | Default | |
 |---|---|---|
+| `layout` | `'auto'` | `'auto'`, `'turkish_q_pc'`, `'us'` or a custom table |
 | `sync_toggle_key` | `{ key = 'E', mods = 'CMD\|SHIFT' }` | |
 | `sync_exclude_key` | `{ key = 'X', mods = 'CMD\|SHIFT' }` | |
 | `pane_move_key` | `{ key = 'J', mods = 'CMD\|SHIFT' }` | |
@@ -100,6 +102,47 @@ Also exported: `pis.actions` (`sync_toggle`, `sync_exclude_toggle`,
 `pane_move`, `gather_right`, `layout_picker`), `pis.apply_layout(window,
 pane, kind, gather_right)`, `pis.notice(window, text)`,
 `pis.palette_entries(extra)` and `pis.palette_only_entries()`.
+
+## Keyboard layouts
+
+WezTerm has no "any key" hook, so sync binds every character your keyboard
+can type. Which characters those are depends on the layout:
+
+| Preset | Layout |
+|---|---|
+| `turkish_q_pc` | macOS Turkish-QWERTY-PC: ç ğ ı ö ş ü, Shift+i = İ, Option characters `@ € { [ ] } ~ …` |
+| `us` | macOS US / ABC. Option composes accented characters (å ∫ …), which are not mirrored |
+
+`layout = 'auto'` (the default) reads the active macOS layout at config
+load, and falls back to `us` when the layout has no preset or on Linux and
+Windows. The config has to be reloaded after you switch layouts. The lookup
+runs on every config load, and `wezterm cli` calls load the config too. So
+once you know your layout, set it explicitly:
+
+```lua
+pis.apply_to_config(config, { layout = 'turkish_q_pc' })
+```
+
+For any other layout, pass a table with the same fields as the presets in
+`plugin/init.lua` (`SYNC_LAYOUTS`); missing fields count as empty:
+
+```lua
+pis.apply_to_config(config, {
+  layout = {
+    unshifted = 'abcdefghijklmnopqrstuvwxyzäöü0123456789...',  -- no modifier
+    capitals  = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ',                   -- WezTerm drops their SHIFT
+    shifted   = 'ÄÖÜ!"§$%&/()=?...',                             -- Shift characters
+    option    = '@€{[]}\\~|',                                    -- Option / AltGr characters
+    meta      = { 'b', 'f', 'd', '.' },                          -- left-Option readline keys
+    physical  = {},                                              -- { key, mods, send } pins
+  },
+})
+```
+
+Only bind a character with a modifier when your layout never types it
+without one. WezTerm also matches the raw unmodified key, so a binding such
+as `','` + SHIFT would catch `;` on a layout where Shift+, types `;`.
+Pull requests with presets for more layouts are welcome.
 
 ## How it works
 
