@@ -122,6 +122,20 @@ welcome. If a pane tool does nothing, look in
 `<home>/.local/share/wezterm/pane-move-error.log`, or
 `$XDG_RUNTIME_DIR/wezterm/` on Linux.
 
+### Known limitation: mux domains (`wezterm connect unix`, SSH/TLS domains)
+
+The pane tools (send, bring, gather, disband, layouts) don't work reliably
+when the GUI is attached to a multiplexer domain, for example when you use
+persistent sessions with `default_gui_startup_args = { 'connect', 'unix' }`.
+
+- After a GUI restart, the GUI and the mux server number panes differently.
+- WezTerm doesn't translate a moved pane's id, so the move fails with "pane N not found".
+- Even with the right ids, a move between tabs leaves a stale tab in the GUI.
+
+These are WezTerm client-domain issues. Sync input, rotate and swap still
+work. With panes owned by the GUI itself (the default local domain),
+everything works.
+
 ## Keyboard layouts
 
 WezTerm has no "any key" hook, so sync binds every character your keyboard
