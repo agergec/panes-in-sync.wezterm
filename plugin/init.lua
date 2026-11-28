@@ -540,10 +540,13 @@ local function sync_broadcast(assignment)
     local jump = sync_scroll_on_input()
     for _, p in ipairs(sync_targets(window, pane)) do
       local ok, err = pcall(function()
-        window:perform_action(assignment, p)
+        -- Jump first, then send: a key such as Enter can close the target
+        -- (a picker overlay closes on Enter), and a jump sent after it would
+        -- then hit a pane that no longer exists
         if jump then
           window:perform_action(action.ScrollToBottom, p)
         end
+        window:perform_action(assignment, p)
       end)
       if not ok then
         wezterm.log_error('sync input: send failed - pane=' .. tostring(p:pane_id()) .. ' error=' .. tostring(err))
