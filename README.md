@@ -20,6 +20,7 @@ Synchronized input and pane management for [WezTerm](https://wezterm.org).
   - main on the left
   - main on top
   - **disband**: every other pane to its own tab
+- **Zoom indicator.** When a pane is zoomed (it hides the other panes of its tab), the tab gets a 󰊓 mark and the status bar a `ZOOM 1/4` badge (1 of 4 panes visible).
 - **Status-bar notices.** Short messages appear in the right status bar; macOS blocks WezTerm's toast notifications.
 - **Inactive-pane dimming**, so the focused pane stands out (optional).
 
@@ -52,17 +53,17 @@ the plugin gives you helper functions to call from the handlers you already have
 
 ```lua
 wezterm.on('format-tab-title', function(tab, tabs, panes, cfg, hover, max_width)
-  local mark = pis.tab_mark(tab.tab_id)      -- '⟳ ' cells or nil
+  local mark, width = pis.tab_mark(tab.tab_id) -- zoom / '⟳ ' cells and their width, or nil
   if not mark then
     return nil
   end
-  table.insert(mark, { Text = wezterm.truncate_right(tab.active_pane.title, max_width - 2) })
+  table.insert(mark, { Text = wezterm.truncate_right(tab.active_pane.title, max_width - width) })
   return mark
 end)
 
 wezterm.on('update-right-status', function(window, pane)
   pis.reconcile(window, pane)                -- follow tab switches
-  local cells = pis.status_cells(window, pane) -- notice + SYNC badge
+  local cells = pis.status_cells(window, pane) -- notice + ZOOM + SYNC badges
   table.insert(cells, { Text = ' ' .. window:active_workspace() .. ' ' })
   window:set_right_status(wezterm.format(cells))
 end)
@@ -87,6 +88,14 @@ takes, so Ctrl+Shift is the default there. Exclude uses O because
 
 The palette also has the layouts, gather, disband, pane rotation and swap.
 
+To have the ZOOM badge appear at once instead of on the next status tick,
+bind your zoom key to `pis.actions.zoom_toggle` instead of
+`TogglePaneZoomState`:
+
+```lua
+{ key = 'Enter', mods = 'CMD|SHIFT', action = pis.actions.zoom_toggle },
+```
+
 ## Options
 
 | Option | Default | |
@@ -103,7 +112,7 @@ The palette also has the layouts, gather, disband, pane rotation and swap.
 | `refresh_status` | `nil` | `function(window, pane)` for immediate status redraws |
 
 Also exported: `pis.actions` (`sync_toggle`, `sync_exclude_toggle`,
-`pane_move`, `gather_right`, `layout_picker`), `pis.apply_layout(window,
+`pane_move`, `gather_right`, `layout_picker`, `zoom_toggle`), `pis.apply_layout(window,
 pane, kind, gather_right)`, `pis.notice(window, text)`,
 `pis.palette_entries(extra)` and `pis.palette_only_entries()`.
 

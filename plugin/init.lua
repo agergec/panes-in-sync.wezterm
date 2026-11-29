@@ -112,6 +112,48 @@ local function status_notice(window, text)
   end
 end
 
+-- --- 1b. ZOOM INDICATOR ---
+-- A zoomed pane (TogglePaneZoomState) hides the other panes of its tab, and
+-- WezTerm shows nothing for it. M.tab_mark adds a mark in front of the tab
+-- title and M.status_cells a "ZOOM 1/4" badge (1 of 4 panes visible). Only
+-- for tabs with 2+ panes: a single pane can't be zoomed in a visible way.
+local ZOOM_GLYPH = wezterm.nerdfonts.md_fullscreen
+
+-- Pane count of a zoomed tab, nil when the tab isn't zoomed (or is gone)
+local function zoom_pane_count(tab_id)
+  local ok, count = pcall(function()
+    local tab = wezterm.mux.get_tab(tab_id)
+    if not tab then
+      return nil
+    end
+    local infos = tab:panes_with_info()
+    if #infos < 2 then
+      return nil
+    end
+    for _, info in ipairs(infos) do
+      if info.is_zoomed then
+        return #infos
+      end
+    end
+    return nil
+  end)
+  if not ok then
+    -- Not logged per call: format-tab-title runs for every tab on every repaint
+    return nil
+  end
+  return count
+end
+
+-- Zoom / unzoom, then redraw the status at once instead of on the next tick
+local zoom_toggle = wezterm.action_callback(function(window, pane)
+  window:perform_action(wezterm.action.TogglePaneZoomState, pane)
+  local tab = window:active_tab()
+  local tab_id = tab and tab:tab_id() or nil
+  wezterm.log_info('zoom toggled - tab=' .. tostring(tab_id) .. ' pane=' .. tostring(pane:pane_id())
+    .. ' zoomed_panes=' .. tostring(tab_id and zoom_pane_count(tab_id) or nil))
+  refresh_status(window, pane)
+end)
+
 
 -- --- 2. SYNCHRONIZED INPUT (MobaXterm MultiExec / tmux synchronize-panes) ---
 -- WezTerm has no "any key pressed" hook, so sync mode is a key table that
@@ -1427,7 +1469,7 @@ end
 local SYNC_PICKER_BUILTINS = {
   { 'Pane: split right', 'md_arrow_split_vertical', action.SplitHorizontal { domain = 'CurrentPaneDomain' } },
   { 'Pane: split down', 'md_arrow_split_horizontal', action.SplitVertical { domain = 'CurrentPaneDomain' } },
-  { 'Pane: zoom / unzoom', 'md_magnify_plus_outline', action.TogglePaneZoomState },
+  { 'Pane: zoom / unzoom', 'md_magnify_plus_outline', zoom_toggle },
   { 'Pane: close', 'md_close_box_outline', action.CloseCurrentPane { confirm = true } },
   { 'Tab: new tab', 'md_tab_plus', action.SpawnTab 'CurrentPaneDomain' },
   { 'Tab: navigator', 'md_tab', action.ShowTabNavigator },
@@ -1640,8 +1682,9 @@ function M.reconcile(window, pane)
   end
 end
 
--- Format cells for the right status: the current notice and the SYNC badge
--- (empty list when neither applies). Put them in front of your own cells.
+-- Format cells for the right status: the current notice, the ZOOM badge and
+-- the SYNC badge (empty list when none applies). Put them in front of your
+-- own cells.
 function M.status_cells(window, pane)
   local cells = {}
   local notice = status_notices[window:window_id()]
@@ -1658,6 +1701,19 @@ function M.status_cells(window, pane)
     end
   end
   local active_tab = window:active_tab()
+  local zoom_count = active_tab and zoom_pane_count(active_tab:tab_id()) or nil
+  if zoom_count then
+    for _, c in ipairs({
+      { Background = { AnsiColor = 'Silver' } },
+      { Foreground = { AnsiColor = 'Black' } },
+      { Attribute = { Intensity = 'Bold' } },
+      { Text = ' ' .. ZOOM_GLYPH .. ' ZOOM 1/' .. tostring(zoom_count) .. ' ' },
+      'ResetAttributes',
+      { Text = ' ' },
+    }) do
+      table.insert(cells, c)
+    end
+  end
   local slot = active_tab and sync_tab_slot(active_tab:tab_id()) or nil
   if slot then
     for _, c in ipairs({
@@ -1674,19 +1730,29 @@ function M.status_cells(window, pane)
   return cells
 end
 
--- "⟳ " cells in the session color for a synced tab, nil otherwise. Put them
--- in front of your tab title in 'format-tab-title' (they take 2 cells).
+-- Mark cells for the front of a tab title in 'format-tab-title', nil when
+-- the tab needs none: "⟳ " in the session color for a synced tab, and the
+-- zoom glyph for a zoomed tab. The second value is the width in cells.
 function M.tab_mark(tab_id)
+  local cells, width = {}, 0
+  if zoom_pane_count(tab_id) then
+    table.insert(cells, { Attribute = { Intensity = 'Bold' } })
+    table.insert(cells, { Text = ZOOM_GLYPH .. ' ' })
+    table.insert(cells, 'ResetAttributes')
+    width = width + wezterm.column_width(ZOOM_GLYPH .. ' ')
+  end
   local slot = sync_tab_slot(tab_id)
-  if not slot then
+  if slot then
+    table.insert(cells, { Foreground = { AnsiColor = sync_color_entry(slot).name } })
+    table.insert(cells, { Attribute = { Intensity = 'Bold' } })
+    table.insert(cells, { Text = '⟳ ' })
+    table.insert(cells, 'ResetAttributes')
+    width = width + 2
+  end
+  if width == 0 then
     return nil
   end
-  return {
-    { Foreground = { AnsiColor = sync_color_entry(slot).name } },
-    { Attribute = { Intensity = 'Bold' } },
-    { Text = '⟳ ' },
-    'ResetAttributes',
-  }
+  return cells, width
 end
 
 -- Call after window:set_config_overrides() (e.g. a light/dark toggle): the
@@ -1712,6 +1778,7 @@ M.actions = {
   pane_move = pane_move_picker,
   gather_right = pane_gather_right,
   layout_picker = pane_layout_picker,
+  zoom_toggle = zoom_toggle,
 }
 
 -- Lay out the active tab: kind = two_columns | side_by_side | stacked | grid
