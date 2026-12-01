@@ -301,7 +301,9 @@ local function sync_resolve_layout(layout)
   return preset
 end
 
--- Synced tab ids. Tab ids are never reused, so closed tabs need no cleanup.
+-- Synced tab ids -> color slot. Tab ids are never reused, so an entry of a
+-- closed tab can never match again; sync_free_slot drops such entries so
+-- their colors become free for new sessions.
 local function sync_tabs()
   return wezterm.GLOBAL.sync_tabs or {}
 end
@@ -326,8 +328,30 @@ local SYNC_COLORS = {
   { ansi = 7, name = 'Teal' },   -- cyan
 }
 
+-- True when the tab still exists (in this GUI's mux)
+local function sync_tab_exists(key)
+  local id = tonumber(key)
+  if not id then
+    return false
+  end
+  local ok, tab = pcall(wezterm.mux.get_tab, id)
+  return ok and tab ~= nil
+end
+
 -- First slot not used by any synced tab; when all are taken, cycle.
+-- Entries of closed tabs (a tab closed while it was synced) are removed from
+-- `set` first, so their colors are reused; the caller stores `set` back.
 local function sync_free_slot(set)
+  local closed = {}
+  for k, _ in pairs(set) do
+    if not sync_tab_exists(k) then
+      table.insert(closed, k)
+    end
+  end
+  for _, k in ipairs(closed) do
+    set[k] = nil
+    wezterm.log_info('sync color freed - closed tab=' .. tostring(k))
+  end
   local used = {}
   local count = 0
   for k, _ in pairs(set) do
