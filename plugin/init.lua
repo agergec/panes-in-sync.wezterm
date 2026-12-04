@@ -76,8 +76,10 @@ local function tab_label(tab)
   if not title or title == '' then
     title = tab:active_pane():get_title()
   end
-  if #title > 20 then
-    title = title:sub(1, 19) .. '…'
+  -- Cut by cells, not bytes: a byte cut can split a multi-byte character
+  -- (e.g. '·') and the invalid UTF-8 makes wezterm.truncate_right fail later.
+  if wezterm.column_width(title) > 20 then
+    title = wezterm.truncate_right(title, 19) .. '…'
   end
   return title
 end
