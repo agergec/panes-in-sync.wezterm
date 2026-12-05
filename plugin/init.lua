@@ -1456,6 +1456,112 @@ end)
 
 
 -- --- 4. COMMAND PALETTE ENTRIES + SYNC-SAFE PICKER ---
+-- ─── Compare a file in two panes ─────────────────────────────────────────────
+-- For servers that can only be reached interactively (PAM gateways, jump
+-- hosts): the plugin types a command into two panes that prints the file as
+-- base64 between two marker lines, reads both panes' text back, and compares
+-- the bytes on this machine. base64 keeps tabs, trailing spaces and CRLF,
+-- which plain screen text loses.
+
+local COMPARE_BEGIN = '@@PIS-BEGIN-'
+local COMPARE_END = '@@PIS-END-'
+local COMPARE_PLAIN = '@@PIS-PLAIN'
+
+local function compare_trim(s)
+  return (s:gsub('^%s+', ''):gsub('%s+$', ''))
+end
+
+-- 'path' or 'pathA :: pathB' -> pathA, pathB | nil, nil, 'empty'
+local function compare_parse_paths(input)
+  local text = compare_trim(input or '')
+  if text == '' then
+    return nil, nil, 'empty'
+  end
+  local sep = text:find(' :: ', 1, true)
+  if not sep then
+    return text, text, nil
+  end
+  local a = compare_trim(text:sub(1, sep - 1))
+  local b = compare_trim(text:sub(sep + 4))
+  if a == '' or b == '' then
+    return nil, nil, 'empty'
+  end
+  return a, b, nil
+end
+
+-- One shell line (bash, zsh, dash, busybox sh). Each marker is printed from
+-- two printf arguments, so the echoed command line never contains a marker.
+local function compare_remote_command(path, token)
+  local p = shell_quote(path)
+  local t = shell_quote(token)
+  return "printf '%s%s\\n' '" .. COMPARE_BEGIN .. "' " .. t
+    .. '; if command -v base64 >/dev/null 2>&1; then base64 ' .. p .. ' 2>&1'
+    .. "; else printf '%s\\n' '" .. COMPARE_PLAIN .. "'; cat " .. p .. ' 2>&1; fi'
+    .. "; printf '%s%s\\n' '" .. COMPARE_END .. "' " .. t .. '\r'
+end
+
+local function compare_normalize_b64(body)
+  return (body:gsub('%s', ''))
+end
+
+-- Cut the block of `token` out of pane text.
+-- -> { state = 'pending'|'ok'|'plain'|'error', body = string, error = string|nil }
+local function compare_extract(text, token)
+  local begin_line = COMPARE_BEGIN .. token
+  local end_line = COMPARE_END .. token
+  local body = nil
+  for raw in ((text or '') .. '\n'):gmatch('(.-)\r?\n') do
+    local line = raw:gsub('[%s\r]+$', '')
+    if body == nil then
+      if line == begin_line then
+        body = {}
+      end
+    elseif line == end_line then
+      if body[1] == COMPARE_PLAIN then
+        table.remove(body, 1)
+        return { state = 'plain', body = table.concat(body, '\n') }
+      end
+      local joined = table.concat(body, '\n')
+      if compare_normalize_b64(joined):find('[^A-Za-z0-9+/=]') then
+        return { state = 'error', body = joined, error = compare_trim(joined):sub(1, 200) }
+      end
+      return { state = 'ok', body = joined }
+    else
+      table.insert(body, raw)
+    end
+  end
+  return { state = 'pending', body = '' }
+end
+
+-- sh script for the diff tab: decode (or copy) both sides, show the diff,
+-- always remove the four files on exit.
+local function compare_diff_script(files, label_a, label_b, raw_a, raw_b)
+  local q = shell_quote
+  local function load(src, dst, raw)
+    if raw then
+      return 'cp ' .. q(src) .. ' ' .. q(dst)
+    end
+    return 'base64 -d < ' .. q(src) .. ' > ' .. q(dst)
+  end
+  return table.concat({
+    'trap ' .. q('rm -f ' .. q(files.a_in) .. ' ' .. q(files.b_in) .. ' ' .. q(files.a) .. ' ' .. q(files.b)) .. ' EXIT',
+    load(files.a_in, files.a, raw_a) .. ' || exit 1',
+    load(files.b_in, files.b, raw_b) .. ' || exit 1',
+    'if cmp -s ' .. q(files.a) .. ' ' .. q(files.b) .. '; then',
+    "  printf '%s\\n' 'Files are identical.' 'Press Enter to close.'",
+    '  read -r _',
+    '  exit 0',
+    'fi',
+    'if command -v delta >/dev/null 2>&1; then',
+    '  diff -u --label ' .. q(label_a) .. ' --label ' .. q(label_b) .. ' ' .. q(files.a) .. ' ' .. q(files.b)
+      .. ' | delta --side-by-side --paging=always',
+    'else',
+    '  diff -u --label ' .. q(label_a) .. ' --label ' .. q(label_b) .. ' ' .. q(files.a) .. ' ' .. q(files.b)
+      .. ' | less -R',
+    'fi',
+  }, '\n')
+end
+
 -- Entries start with a group name ("Sync:", "Pane:") so typing it lists the
 -- group together (the palette has no sections).
 local function own_palette_head()
@@ -1813,5 +1919,14 @@ M.actions = {
 M.apply_layout = function(window, pane, kind, gather_right)
   pane_layout_apply(window, pane, kind, gather_right)
 end
+
+-- Internal: compare helpers, exposed for tests/compare_spec.lua
+M._compare = {
+  parse_paths = compare_parse_paths,
+  remote_command = compare_remote_command,
+  extract = compare_extract,
+  normalize_b64 = compare_normalize_b64,
+  diff_script = compare_diff_script,
+}
 
 return M
