@@ -14,6 +14,8 @@
     to this one, gather the tabs on the right into this tab.
   • Layouts for the panes of a tab: two columns, side by side, stacked, grid,
     main left, main top; disband a tab into one tab per pane.
+  • Compare a file in two panes (servers reachable only interactively):
+    base64 between marker lines, read back from the panes, diffed locally.
   • Status-bar notices (macOS blocks WezTerm's toast notifications).
   • Stronger dimming of inactive panes (optional).
 
@@ -1806,6 +1808,7 @@ local function own_palette_head()
     { brief = 'Sync: input on/off for this tab', icon = 'md_sync', action = sync_toggle },
     { brief = 'Sync: exclude / include this pane', icon = 'md_eye_off_outline', action = sync_exclude_toggle },
     { brief = 'Pane: move (bring here / to a new tab / window)', icon = 'md_swap_horizontal', action = pane_move_picker },
+    { brief = 'Pane: compare a file with another pane…', icon = 'md_file_compare', action = compare_file },
   }
 end
 
@@ -1926,6 +1929,9 @@ local DEFAULTS = {
   sync_toggle_key = { key = 'E', mods = IS_MAC and 'CMD|SHIFT' or 'CTRL|SHIFT' },
   sync_exclude_key = { key = IS_MAC and 'X' or 'O', mods = IS_MAC and 'CMD|SHIFT' or 'CTRL|SHIFT' },
   pane_move_key = { key = 'J', mods = IS_MAC and 'CMD|SHIFT' or 'CTRL|SHIFT' },
+  -- Compare a file with another pane (false: no key binding). Ctrl+Shift+K
+  -- is WezTerm's clear-scrollback elsewhere, so Y there
+  compare_key = { key = IS_MAC and 'K' or 'Y', mods = IS_MAC and 'CMD|SHIFT' or 'CTRL|SHIFT' },
   -- Existing binding of this key is pointed at the sync-safe palette/picker;
   -- it is added when the config has none.
   command_palette_key = { key = 'P', mods = IS_MAC and 'CMD|SHIFT' or 'CTRL|SHIFT' },
@@ -1979,6 +1985,7 @@ function M.apply_to_config(c, opts)
     .. ' sync=' .. o.sync_toggle_key.mods .. '+' .. o.sync_toggle_key.key
     .. ' exclude=' .. o.sync_exclude_key.mods .. '+' .. o.sync_exclude_key.key
     .. ' move=' .. o.pane_move_key.mods .. '+' .. o.pane_move_key.key
+    .. ' compare=' .. (o.compare_key and (o.compare_key.mods .. '+' .. o.compare_key.key) or 'off')
     .. ' palette=' .. tostring(o.command_palette)
     .. ' extra_entries=' .. tostring(#(o.extra_palette_entries or {})))
 
@@ -1994,6 +2001,9 @@ function M.apply_to_config(c, opts)
   bind(o.sync_toggle_key, sync_toggle)
   bind(o.sync_exclude_key, sync_exclude_toggle)
   bind(o.pane_move_key, pane_move_picker)
+  if o.compare_key then
+    bind(o.compare_key, compare_file)
+  end
 
   if o.sync_mouse_wheel then
     -- Added to the default mouse bindings, which stay in place
@@ -2148,6 +2158,7 @@ M.actions = {
   gather_right = pane_gather_right,
   layout_picker = pane_layout_picker,
   zoom_toggle = zoom_toggle,
+  compare_file = compare_file,
 }
 
 -- Lay out the active tab: kind = two_columns | side_by_side | stacked | grid

@@ -116,6 +116,48 @@ tests.script_has_cleanup = function()
   end
 end
 
+local function find_key(config, key, mods)
+  for _, k in ipairs(config.keys or {}) do
+    if k.key == key and k.mods == mods then
+      return k
+    end
+  end
+  return nil
+end
+
+local IS_MAC = wezterm.target_triple:find('darwin') ~= nil
+local KEY = IS_MAC and 'K' or 'Y'
+local MODS = IS_MAC and 'CMD|SHIFT' or 'CTRL|SHIFT'
+
+tests.binds_compare_key = function()
+  local config = { keys = {} }
+  pis.apply_to_config(config, { command_palette = false })
+  if not find_key(config, KEY, MODS) then
+    error('no ' .. MODS .. '+' .. KEY .. ' binding')
+  end
+  if pis.actions.compare_file == nil then
+    error('M.actions.compare_file missing')
+  end
+end
+
+tests.compare_key_false_disables = function()
+  local config = { keys = {} }
+  pis.apply_to_config(config, { command_palette = false, compare_key = false })
+  if find_key(config, KEY, MODS) then
+    error('binding present although compare_key = false')
+  end
+end
+
+tests.palette_has_compare_entry = function()
+  local found = false
+  for _, e in ipairs(pis.palette_entries({})) do
+    if e.brief == 'Pane: compare a file with another pane…' then
+      found = true
+    end
+  end
+  eq(found, true, 'palette entry')
+end
+
 local names = {}
 for name in pairs(tests) do
   table.insert(names, name)

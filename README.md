@@ -20,6 +20,7 @@ Synchronized input and pane management for [WezTerm](https://wezterm.org).
   - main on the left
   - main on top
   - **disband**: every other pane to its own tab
+- **Compare a file in two panes.** For servers you can only reach interactively (PAM gateways, jump hosts) that can't reach each other. Give a path; the plugin prints the file in both panes as base64 between marker lines, reads it back from the panes and compares the bytes on your machine. Identical files get a notice; otherwise a side-by-side diff opens in a new tab (with [delta](https://github.com/dandavison/delta) if installed, else `diff -u`). Tabs vs spaces, trailing spaces and CRLF all show. See [Compare a file](#compare-a-file).
 - **Zoom indicator.** When a pane is zoomed (it hides the other panes of its tab), the tab gets a 󰊓 mark and the status bar a `ZOOM 1/4` badge (1 of 4 panes visible).
 - **Status-bar notices.** Short messages appear in the right status bar; macOS blocks WezTerm's toast notifications.
 - **Inactive-pane dimming**, so the focused pane stands out (optional).
@@ -80,11 +81,13 @@ override change clears WezTerm's key table stack.
 | `Cmd+Shift+E` | `Ctrl+Shift+E` | Sync input on/off for this tab |
 | `Cmd+Shift+X` | `Ctrl+Shift+O` | While syncing: exclude / include this pane |
 | `Cmd+Shift+J` | `Ctrl+Shift+J` | Pane mover: send / bring / gather / layouts |
+| `Cmd+Shift+K` | `Ctrl+Shift+Y` | Compare a file with another pane |
 | `Cmd+Shift+P` | `Ctrl+Shift+P` | Command palette (sync-safe list while syncing) |
 
 On Windows and Linux, `Cmd` is the Super/Windows key, which the desktop often
 takes, so Ctrl+Shift is the default there. Exclude uses O because
-`Ctrl+Shift+X` is WezTerm's copy mode.
+`Ctrl+Shift+X` is WezTerm's copy mode, and compare uses Y because
+`Ctrl+Shift+K` clears the scrollback.
 
 The palette also has the layouts, gather, disband, pane rotation and swap.
 
@@ -104,6 +107,7 @@ bind your zoom key to `pis.actions.zoom_toggle` instead of
 | `sync_toggle_key` | `{ key = 'E', mods = 'CMD\|SHIFT' }` | |
 | `sync_exclude_key` | `{ key = 'X', mods = 'CMD\|SHIFT' }` | |
 | `pane_move_key` | `{ key = 'J', mods = 'CMD\|SHIFT' }` | |
+| `compare_key` | `{ key = 'K', mods = 'CMD\|SHIFT' }` | `false`: no key binding |
 | `command_palette_key` | `{ key = 'P', mods = 'CMD\|SHIFT' }` | existing binding is redirected, or added |
 | `sync_mouse_wheel` | `true` | wheel scrolls all synced panes |
 | `command_palette` | `true` | register `augment-command-palette` |
@@ -112,9 +116,37 @@ bind your zoom key to `pis.actions.zoom_toggle` instead of
 | `refresh_status` | `nil` | `function(window, pane)` for immediate status redraws |
 
 Also exported: `pis.actions` (`sync_toggle`, `sync_exclude_toggle`,
-`pane_move`, `gather_right`, `layout_picker`, `zoom_toggle`), `pis.apply_layout(window,
+`pane_move`, `gather_right`, `layout_picker`, `zoom_toggle`, `compare_file`), `pis.apply_layout(window,
 pane, kind, gather_right)`, `pis.notice(window, text)`,
 `pis.palette_entries(extra)` and `pis.palette_only_entries()`.
+
+## Compare a file
+
+1. Press `Cmd+Shift+K` (or pick **Pane: compare a file with another pane…** in the palette).
+2. Type the path. If it differs between the servers, type `pathA :: pathB`
+   (pathA is read in the focused pane).
+3. With two panes in the tab, the other pane is used; with more, pick it from
+   a list.
+
+Both panes must be at a shell prompt (not in vim, less or sftp). The command
+is typed only into those two panes, also while sync is on.
+
+| Result | What you see |
+|---|---|
+| Same bytes | Notice: `Files are identical (N bytes)` |
+| Different | A new tab with the side-by-side diff; close it with `q` |
+| File missing or unreadable | Notice with the server's error message |
+| No answer in 30 s | Notice; the pane was probably busy |
+| No `base64` on a server | Compared as text (not byte-exact), with a notice |
+
+Things to know:
+
+- The file passes through the screen, so the scrollback limits its size:
+  about 5 MB with `scrollback_lines = 100000`.
+- Session recording on the gateway (PAM) records the typed command and the
+  base64 output, as it would record a `cat`.
+- Copies of both files are kept in `~/.local/share/wezterm/compare` (mode
+  0700) only while the diff tab is open.
 
 ## Platforms
 
