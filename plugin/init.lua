@@ -1468,6 +1468,7 @@ end)
 local COMPARE_BEGIN = '@@PIS-BEGIN-'
 local COMPARE_END = '@@PIS-END-'
 local COMPARE_PLAIN = '@@PIS-PLAIN'
+local COMPARE_SIZE = '@@PIS-SIZE'
 
 local function compare_trim(s)
   return (s:gsub('^%s+', ''):gsub('%s+$', ''))
@@ -1493,12 +1494,28 @@ end
 
 -- One shell line (bash, zsh, dash, busybox sh). Each marker is printed from
 -- two printf arguments, so the echoed command line never contains a marker.
+-- The base64 branch also sends the byte count, so a block that lost lines on
+-- the way (scrollback limit, mux client panes) is caught instead of diffed.
+-- The plain branch ends the last line, so a file without a final newline
+-- doesn't glue the end marker onto it. Files are read from stdin: macOS
+-- base64 takes no file argument, and a path starting with '-' stays a path.
+local function compare_quote_path(path)
+  if path == '~' then
+    return '~'
+  end
+  if path:sub(1, 2) == '~/' then
+    return '~/' .. shell_quote(path:sub(3))
+  end
+  return shell_quote(path)
+end
+
 local function compare_remote_command(path, token)
-  local p = shell_quote(path)
+  local p = compare_quote_path(path)
   local t = shell_quote(token)
   return "printf '%s%s\\n' '" .. COMPARE_BEGIN .. "' " .. t
-    .. '; if command -v base64 >/dev/null 2>&1; then base64 < ' .. p .. ' 2>&1'
-    .. "; else printf '%s\\n' '" .. COMPARE_PLAIN .. "'; cat " .. p .. ' 2>&1; fi'
+    .. '; if command -v base64 >/dev/null 2>&1; then'
+    .. " printf '%s %s\\n' '" .. COMPARE_SIZE .. "' \"$(wc -c < " .. p .. ')\"; base64 < ' .. p .. ' 2>&1'
+    .. "; else printf '%s\\n' '" .. COMPARE_PLAIN .. "'; cat < " .. p .. " 2>&1; printf '\\n'; fi"
     .. "; printf '%s%s\\n' '" .. COMPARE_END .. "' " .. t .. '\r'
 end
 
@@ -1507,7 +1524,7 @@ local function compare_normalize_b64(body)
 end
 
 -- Cut the block of `token` out of pane text.
--- -> { state = 'pending'|'ok'|'plain'|'error', body = string, error = string|nil }
+-- -> { state = 'pending'|'ok'|'plain'|'incomplete'|'error', body = string, error = string|nil }
 local function compare_extract(text, token)
   local begin_line = COMPARE_BEGIN .. token
   local end_line = COMPARE_END .. token
@@ -1521,11 +1538,44 @@ local function compare_extract(text, token)
     elseif line == end_line then
       if body[1] == COMPARE_PLAIN then
         table.remove(body, 1)
+        -- Drop the line end the command added after cat
+        if body[#body] == '' then
+          table.remove(body)
+        end
         return { state = 'plain', body = table.concat(body, '\n') .. '\n' }
       end
-      local joined = table.concat(body, '\n')
-      if compare_normalize_b64(joined):find('[^A-Za-z0-9+/=]') then
-        return { state = 'error', body = joined, error = compare_trim(joined):sub(1, 200) }
+      local size = nil
+      local data = {}
+      local bad = nil
+      for _, l in ipairs(body) do
+        local n = l:match('^' .. COMPARE_SIZE:gsub('%-', '%%-') .. '%s+(%d+)%s*$')
+        if n then
+          size = tonumber(n)
+        elseif l:gsub('%s+$', ''):find('[^A-Za-z0-9+/=]') then
+          -- Report only a line that is not base64: never file content
+          bad = bad or compare_trim(l):sub(1, 200)
+        else
+          table.insert(data, l)
+        end
+      end
+      if bad then
+        return { state = 'error', body = '', error = bad }
+      end
+      local joined = table.concat(data, '\n')
+      -- A mux client pane shows the end line before it has fetched every
+      -- line above it: missing size line or too little data = read again
+      if not size then
+        return { state = 'incomplete', body = '', error = 'incomplete read: size line missing' }
+      end
+      local want = math.ceil(size / 3) * 4
+      local got = #compare_normalize_b64(joined)
+      if got < want then
+        return { state = 'incomplete', body = '', error = 'incomplete read: ' .. got .. ' of ' .. want
+          .. ' base64 characters arrived' }
+      end
+      if got > want then
+        return { state = 'error', body = '', error = 'unexpected data: ' .. got .. ' base64 characters for '
+          .. size .. ' bytes' }
       end
       return { state = 'ok', body = joined }
     else
@@ -1558,6 +1608,10 @@ local function compare_diff_script(files, label_a, label_b, raw_a, raw_b)
   end
   return table.concat({
     'trap ' .. q('rm -f ' .. q(files.a_in) .. ' ' .. q(files.b_in) .. ' ' .. q(files.a) .. ' ' .. q(files.b)) .. ' EXIT',
+    -- dash skips the EXIT trap on a signal (tab closed): exit normally instead
+    "trap 'exit 1' HUP INT TERM",
+    -- Started from the Dock, PATH lacks Homebrew, where delta usually is
+    'PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"',
     load(files.a_in, files.a, raw_a) .. ' || exit 1',
     load(files.b_in, files.b, raw_b) .. ' || exit 1',
     'if cmp -s ' .. q(files.a) .. ' ' .. q(files.b) .. '; then',
@@ -1662,12 +1716,14 @@ local function compare_finish(window, pane, sides, token)
   local label_b = b.label .. ':' .. b.path
   local script = compare_diff_script(files, label_a, label_b, ra.state == 'plain', rb.state == 'plain')
   wezterm.log_info('compare: opening diff tab - token=' .. token)
-  window:perform_action(action.SpawnCommandInNewTab { args = { 'sh', '-c', script } }, pane)
+  window:perform_action(action.SpawnCommandInNewTab { domain = 'DefaultDomain', args = { 'sh', '-c', script } }, pane)
   if ra.state == 'plain' or rb.state == 'plain' then
     local who = ra.state == 'plain' and a.label or b.label
     status_notice(window, 'Compared as text, not byte-exact (no base64 on ' .. who .. ')')
   end
 end
+
+local compare_poll_safe
 
 local function compare_poll(window, pane, sides, token, started)
   local done = true
@@ -1692,10 +1748,19 @@ local function compare_poll(window, pane, sides, token, started)
           status_notice(window, 'A pane closed during the comparison')
           return
         end
-        s.result = compare_extract(full, token)
-        if s.result.state == 'pending' then
-          -- Begin marker scrolled out of the scrollback
-          s.result = { state = 'error', body = '', error = 'file too large for the scrollback' }
+        local r = compare_extract(full, token)
+        if r.state == 'pending' or r.state == 'incomplete' then
+          -- Mux client panes fetch lines late: read again on the next tick.
+          -- Still like this at the timeout: the begin marker scrolled out of
+          -- the scrollback (pending) or lines are missing (incomplete).
+          if not s.last then
+            wezterm.log_info('compare: block not complete yet, reading again - token=' .. token
+              .. ' pane=' .. s.pane:pane_id() .. ' state=' .. r.state .. ' ' .. tostring(r.error))
+          end
+          s.last = r
+          done = false
+        else
+          s.result = r
         end
       else
         done = false
@@ -1709,6 +1774,13 @@ local function compare_poll(window, pane, sides, token, started)
   if os.time() - started >= COMPARE_TIMEOUT then
     for _, s in ipairs(sides) do
       if not s.result then
+        if s.last then
+          local why = s.last.state == 'pending' and 'file too large for the scrollback' or s.last.error
+          wezterm.log_error('compare: timeout, block incomplete - token=' .. token .. ' pane='
+            .. s.pane:pane_id() .. ' reason=' .. why)
+          status_notice(window, s.label .. ': ' .. why)
+          return
+        end
         wezterm.log_error('compare: timeout - token=' .. token .. ' pane=' .. s.pane:pane_id())
         status_notice(window, 'No answer from ' .. s.label .. ' in ' .. COMPARE_TIMEOUT
           .. ' s (is a shell prompt open?)')
@@ -1717,8 +1789,17 @@ local function compare_poll(window, pane, sides, token, started)
     end
   end
   wezterm.time.call_after(COMPARE_POLL, function()
-    compare_poll(window, pane, sides, token, started)
+    compare_poll_safe(window, pane, sides, token, started)
   end)
+end
+
+-- A Lua error inside call_after only reaches the debug log: catch it and say so
+compare_poll_safe = function(window, pane, sides, token, started)
+  local ok, err = pcall(compare_poll, window, pane, sides, token, started)
+  if not ok then
+    wezterm.log_error('compare: failed - token=' .. token .. ' error=' .. tostring(err))
+    pcall(status_notice, window, 'Compare failed, see the WezTerm log')
+  end
 end
 
 -- Type the marked command into `pane` and the other pane, then poll
@@ -1730,11 +1811,24 @@ local function compare_run(window, pane, path_a, path_b, other)
   }
   wezterm.log_info('compare: start - token=' .. token .. ' pane_a=' .. pane:pane_id() .. ' path_a=' .. path_a
     .. ' pane_b=' .. other:pane_id() .. ' path_b=' .. path_b)
+  -- Typed into vim the command would edit the buffer: refuse full-screen programs
+  for _, s in ipairs(sides) do
+    local ok_alt, alt = pcall(function()
+      return s.pane:is_alt_screen_active()
+    end)
+    if ok_alt and alt then
+      wezterm.log_info('compare: refused - token=' .. token .. ' pane=' .. s.pane:pane_id() .. ' alt screen active')
+      status_notice(window, s.label .. ' is running a full-screen program; go back to the shell prompt')
+      return
+    end
+  end
+  -- Leftovers of diff tabs that died without cleanup (WezTerm quit, crash)
+  wezterm.background_child_process({ 'find', compare_dir(), '-type', 'f', '-mmin', '+1440', '-delete' })
   for _, s in ipairs(sides) do
     s.pane:send_text(compare_remote_command(s.path, token))
   end
   status_notice(window, 'Comparing ' .. (path_a == path_b and path_a or (path_a .. ' / ' .. path_b)) .. '…')
-  compare_poll(window, pane, sides, token, os.time())
+  compare_poll_safe(window, pane, sides, token, os.time())
 end
 
 -- input: 'path' or 'pathA :: pathB'; other_pane_id: nil = choose
@@ -1745,8 +1839,8 @@ local function compare_start(window, pane, input, other_pane_id)
     return
   end
   if other_pane_id then
-    local other = wezterm.mux.get_pane(other_pane_id)
-    if not other then
+    local ok_pane, other = pcall(wezterm.mux.get_pane, other_pane_id)
+    if not ok_pane or not other then
       status_notice(window, 'The chosen pane is gone')
       return
     end

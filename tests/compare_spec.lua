@@ -78,7 +78,7 @@ end
 
 tests.extract_ok = function()
   local cmd = C.remote_command('/etc/a', 'T1'):gsub('\r$', '')
-  local r = C.extract(lines('$ ' .. cmd, '@@PIS-BEGIN-T1', 'aGVs', 'bG8K', '@@PIS-END-T1', '$ '), 'T1')
+  local r = C.extract(lines('$ ' .. cmd, '@@PIS-BEGIN-T1', '@@PIS-SIZE 6', 'aGVs', 'bG8K', '@@PIS-END-T1', '$ '), 'T1')
   eq(r.state, 'ok', 'state')
   eq(C.normalize_b64(r.body), 'aGVsbG8K', 'body')
 end
@@ -114,6 +114,58 @@ tests.script_has_cleanup = function()
   for _, p in ipairs({ "'/t/a b.b64'", "'/t/b.b64'", "'/t/a'", "'/t/b'" }) do
     has(s, p, 'path')
   end
+end
+
+-- Final review fixes
+tests.command_expands_home = function()
+  local cmd = C.remote_command("~/my app.conf", 'T1')
+  has(cmd, [[~/'my app.conf']], 'tilde left unquoted')
+end
+
+tests.command_plain_reads_stdin = function()
+  has(C.remote_command('-x', 'T1'), "cat < '-x'", 'cat from stdin')
+end
+
+tests.command_sends_size = function()
+  has(C.remote_command('/etc/a', 'T1'), "wc -c < '/etc/a'", 'size')
+end
+
+tests.command_plain_ends_line = function()
+  -- cat of a file without a final newline must not glue the end marker on
+  local cmd = C.remote_command('/etc/a', 'T1')
+  has(cmd, "cat < '/etc/a' 2>&1; printf '\\n'", 'newline after cat')
+end
+
+tests.extract_checks_size = function()
+  local ok = C.extract(lines('@@PIS-BEGIN-T1', '@@PIS-SIZE 6', 'aGVsbG8K', '@@PIS-END-T1'), 'T1')
+  eq(ok.state, 'ok', 'state ok')
+  eq(C.normalize_b64(ok.body), 'aGVsbG8K', 'body without size line')
+  local short = C.extract(lines('@@PIS-BEGIN-T1', '@@PIS-SIZE 600', 'aGVsbG8K', '@@PIS-END-T1'), 'T1')
+  -- A mux client pane fetches lines late: incomplete means read again
+  eq(short.state, 'incomplete', 'state short')
+  has(short.error, 'incomplete', 'error text')
+  local nosize = C.extract(lines('@@PIS-BEGIN-T1', '', 'aGVsbG8K', '@@PIS-END-T1'), 'T1')
+  eq(nosize.state, 'incomplete', 'state without size line')
+  local long = C.extract(lines('@@PIS-BEGIN-T1', '@@PIS-SIZE 3', 'aGVsbG8K', '@@PIS-END-T1'), 'T1')
+  eq(long.state, 'error', 'state with too much data')
+end
+
+tests.extract_error_hides_content = function()
+  local r = C.extract(lines('@@PIS-BEGIN-T1', 'c2VjcmV0cGFzc3dvcmQ=', 'base64: read error', '@@PIS-END-T1'), 'T1')
+  eq(r.state, 'error', 'state')
+  eq(r.error, 'base64: read error', 'only the non-base64 line')
+end
+
+tests.extract_plain_drops_added_newline = function()
+  local r = C.extract(lines('@@PIS-BEGIN-T1', '@@PIS-PLAIN', 'key = 1', '', '@@PIS-END-T1'), 'T1')
+  eq(r.body, 'key = 1\n', 'body')
+end
+
+tests.script_cleans_on_signals = function()
+  local s = C.diff_script({ a_in = '/t/1', b_in = '/t/2', a = '/t/3', b = '/t/4' }, 'l', 'r', false, false)
+  -- dash skips the EXIT trap on a signal: turn signals into a normal exit
+  has(s, "trap 'exit 1' HUP INT TERM", 'signals')
+  has(s, '/opt/homebrew/bin', 'homebrew PATH')
 end
 
 local function find_key(config, key, mods)

@@ -128,8 +128,11 @@ pane, kind, gather_right)`, `pis.notice(window, text)`,
 3. With two panes in the tab, the other pane is used; with more, pick it from
    a list.
 
-Both panes must be at a shell prompt (not in vim, less or sftp). The command
-is typed only into those two panes, also while sync is on.
+Both panes must be at a shell prompt of a POSIX shell (sh, bash, zsh, dash,
+busybox; not fish or csh). A pane running a full-screen program (vim, less,
+top) is refused with a notice. The command is typed only into those two
+panes, also while sync is on. `~/` at the start of a path is expanded on the
+server; nothing else is (no `$VARS`, no wildcards).
 
 | Result | What you see |
 |---|---|
@@ -143,6 +146,9 @@ Things to know:
 
 - The file passes through the screen, so the scrollback limits its size:
   about 5 MB with `scrollback_lines = 100000`.
+- The server also sends the file size. A block that arrives incomplete (for
+  example in a mux client pane, which fetches lines late) is read again until
+  it is complete, so a partial read never shows up as a difference.
 - Session recording on the gateway (PAM) records the typed command and the
   base64 output, as it would record a `cat`.
 - Copies of both files are kept in `~/.local/share/wezterm/compare` (mode
