@@ -58,6 +58,20 @@ tests.command_quotes_path = function()
   end
 end
 
+tests.command_reads_file_from_stdin = function()
+  -- macOS base64 takes no file argument; stdin works with GNU, busybox, macOS
+  has(C.remote_command('/etc/a', 'T1'), "base64 < '/etc/a'", 'stdin redirect')
+end
+
+tests.has_end_without_begin = function()
+  -- The poll reads only the last screen rows; a big file pushes the begin
+  -- marker out of them, so the quick check must look for the end line alone
+  eq(C.has_end(lines('aGVs', '@@PIS-END-T1', '$ '), 'T1'), true, 'end seen')
+  eq(C.has_end(lines('aGVs', '@@PIS-END-T0', '$ '), 'T1'), false, 'other token')
+  local cmd = C.remote_command('/etc/a', 'T1'):gsub('\r$', '')
+  eq(C.has_end('$ ' .. cmd, 'T1'), false, 'echoed command')
+end
+
 tests.extract_pending = function()
   eq(C.extract(lines('$ x', '@@PIS-BEGIN-T1', 'aGVs'), 'T1').state, 'pending', 'state')
 end
@@ -88,7 +102,9 @@ end
 tests.extract_plain = function()
   local r = C.extract(lines('@@PIS-BEGIN-T1', '@@PIS-PLAIN', 'key = 1', '@@PIS-END-T1'), 'T1')
   eq(r.state, 'plain', 'state')
-  eq(r.body, 'key = 1', 'body')
+  -- cat's last line ends with a newline before the end marker; keep it, or
+  -- every text comparison shows a bogus 'No newline at end of file'
+  eq(r.body, 'key = 1\n', 'body')
 end
 
 tests.script_has_cleanup = function()

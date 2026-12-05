@@ -1495,7 +1495,7 @@ local function compare_remote_command(path, token)
   local p = shell_quote(path)
   local t = shell_quote(token)
   return "printf '%s%s\\n' '" .. COMPARE_BEGIN .. "' " .. t
-    .. '; if command -v base64 >/dev/null 2>&1; then base64 ' .. p .. ' 2>&1'
+    .. '; if command -v base64 >/dev/null 2>&1; then base64 < ' .. p .. ' 2>&1'
     .. "; else printf '%s\\n' '" .. COMPARE_PLAIN .. "'; cat " .. p .. ' 2>&1; fi'
     .. "; printf '%s%s\\n' '" .. COMPARE_END .. "' " .. t .. '\r'
 end
@@ -1519,7 +1519,7 @@ local function compare_extract(text, token)
     elseif line == end_line then
       if body[1] == COMPARE_PLAIN then
         table.remove(body, 1)
-        return { state = 'plain', body = table.concat(body, '\n') }
+        return { state = 'plain', body = table.concat(body, '\n') .. '\n' }
       end
       local joined = table.concat(body, '\n')
       if compare_normalize_b64(joined):find('[^A-Za-z0-9+/=]') then
@@ -1531,6 +1531,17 @@ local function compare_extract(text, token)
     end
   end
   return { state = 'pending', body = '' }
+end
+
+-- True when the end line of `token` is in `text` (begin may be off-screen)
+local function compare_has_end(text, token)
+  local end_line = COMPARE_END .. token
+  for raw in ((text or '') .. '\n'):gmatch('(.-)\r?\n') do
+    if raw:gsub('[%s\r]+$', '') == end_line then
+      return true
+    end
+  end
+  return false
 end
 
 -- sh script for the diff tab: decode (or copy) both sides, show the diff,
@@ -1561,6 +1572,232 @@ local function compare_diff_script(files, label_a, label_b, raw_a, raw_b)
     'fi',
   }, '\n')
 end
+
+local COMPARE_TIMEOUT = 30
+local COMPARE_POLL = 0.3
+
+local function compare_pane_label(p)
+  local ok, title = pcall(function()
+    return p:get_title()
+  end)
+  if not ok or not title or title == '' then
+    title = 'pane ' .. tostring(p:pane_id())
+  end
+  return wezterm.truncate_right(title, 30)
+end
+
+local function compare_dir()
+  return wezterm_runtime_dir() .. '/compare'
+end
+
+local function compare_write(path, text)
+  local f, err = io.open(path, 'w')
+  if not f then
+    return false, err
+  end
+  f:write(text)
+  f:close()
+  return true
+end
+
+local function compare_remove(paths)
+  for _, p in ipairs(paths) do
+    os.remove(p)
+  end
+end
+
+-- Both blocks are complete: show the result
+local function compare_finish(window, pane, sides, token)
+  local a, b = sides[1], sides[2]
+  for _, s in ipairs(sides) do
+    if s.result.state == 'error' then
+      local first = s.result.error:match('^[^\n]*') or s.result.error
+      wezterm.log_error('compare: remote error - token=' .. token .. ' pane=' .. s.pane:pane_id()
+        .. ' path=' .. s.path .. ' error=' .. first)
+      status_notice(window, s.label .. ': ' .. first)
+      return
+    end
+  end
+  local ra, rb = a.result, b.result
+  local body_a = ra.state == 'ok' and compare_normalize_b64(ra.body) or ra.body
+  local body_b = rb.state == 'ok' and compare_normalize_b64(rb.body) or rb.body
+  wezterm.log_info('compare: blocks read - token=' .. token .. ' a=' .. ra.state .. '/' .. #body_a
+    .. ' b=' .. rb.state .. '/' .. #body_b)
+  if ra.state == rb.state and body_a == body_b then
+    local size = #body_a
+    if ra.state == 'ok' then
+      local pad = select(2, body_a:gsub('=', ''))
+      size = math.floor(#body_a * 3 / 4) - pad
+    end
+    wezterm.log_info('compare: identical - token=' .. token .. ' bytes=' .. size)
+    status_notice(window, 'Files are identical (' .. size .. ' bytes)')
+    return
+  end
+
+  local dir = compare_dir()
+  local ok_mkdir = wezterm.run_child_process({ 'mkdir', '-p', '-m', '700', dir })
+  if not ok_mkdir then
+    wezterm.log_error('compare: cannot create temp dir - dir=' .. dir)
+    status_notice(window, 'Compare failed: cannot create ' .. dir)
+    return
+  end
+  local base = dir .. '/' .. token
+  local files = {
+    a_in = base .. (ra.state == 'ok' and '-a.b64' or '-a.txt'),
+    b_in = base .. (rb.state == 'ok' and '-b.b64' or '-b.txt'),
+    a = base .. '-a',
+    b = base .. '-b',
+  }
+  local okw_a, err_a = compare_write(files.a_in, body_a)
+  local okw_b, err_b = compare_write(files.b_in, body_b)
+  if not okw_a or not okw_b then
+    wezterm.log_error('compare: cannot write temp files - ' .. tostring(err_a or err_b))
+    compare_remove({ files.a_in, files.b_in })
+    status_notice(window, 'Compare failed: cannot write temp files')
+    return
+  end
+  local label_a = a.label .. ':' .. a.path
+  local label_b = b.label .. ':' .. b.path
+  local script = compare_diff_script(files, label_a, label_b, ra.state == 'plain', rb.state == 'plain')
+  wezterm.log_info('compare: opening diff tab - token=' .. token)
+  window:perform_action(action.SpawnCommandInNewTab { args = { 'sh', '-c', script } }, pane)
+  if ra.state == 'plain' or rb.state == 'plain' then
+    local who = ra.state == 'plain' and a.label or b.label
+    status_notice(window, 'Compared as text, not byte-exact (no base64 on ' .. who .. ')')
+  end
+end
+
+local function compare_poll(window, pane, sides, token, started)
+  local done = true
+  for _, s in ipairs(sides) do
+    if not s.result then
+      local ok, text = pcall(function()
+        return s.pane:get_logical_lines_as_text(40)
+      end)
+      if not ok then
+        wezterm.log_error('compare: pane gone - token=' .. token .. ' error=' .. tostring(text))
+        status_notice(window, 'A pane closed during the comparison')
+        return
+      end
+      if compare_has_end(text, token) then
+        -- The end marker is on screen: read the whole block once
+        local okf, full = pcall(function()
+          local dims = s.pane:get_dimensions()
+          return s.pane:get_logical_lines_as_text(dims.scrollback_rows)
+        end)
+        if not okf then
+          wezterm.log_error('compare: pane gone - token=' .. token .. ' error=' .. tostring(full))
+          status_notice(window, 'A pane closed during the comparison')
+          return
+        end
+        s.result = compare_extract(full, token)
+        if s.result.state == 'pending' then
+          -- Begin marker scrolled out of the scrollback
+          s.result = { state = 'error', body = '', error = 'file too large for the scrollback' }
+        end
+      else
+        done = false
+      end
+    end
+  end
+  if done then
+    compare_finish(window, pane, sides, token)
+    return
+  end
+  if os.time() - started >= COMPARE_TIMEOUT then
+    for _, s in ipairs(sides) do
+      if not s.result then
+        wezterm.log_error('compare: timeout - token=' .. token .. ' pane=' .. s.pane:pane_id())
+        status_notice(window, 'No answer from ' .. s.label .. ' in ' .. COMPARE_TIMEOUT
+          .. ' s (is a shell prompt open?)')
+        return
+      end
+    end
+  end
+  wezterm.time.call_after(COMPARE_POLL, function()
+    compare_poll(window, pane, sides, token, started)
+  end)
+end
+
+-- Type the marked command into `pane` and the other pane, then poll
+local function compare_run(window, pane, path_a, path_b, other)
+  local token = string.format('%x%04x', os.time(), math.random(0, 0xffff))
+  local sides = {
+    { pane = pane, path = path_a, label = compare_pane_label(pane) },
+    { pane = other, path = path_b, label = compare_pane_label(other) },
+  }
+  wezterm.log_info('compare: start - token=' .. token .. ' pane_a=' .. pane:pane_id() .. ' path_a=' .. path_a
+    .. ' pane_b=' .. other:pane_id() .. ' path_b=' .. path_b)
+  for _, s in ipairs(sides) do
+    s.pane:send_text(compare_remote_command(s.path, token))
+  end
+  status_notice(window, 'Comparing ' .. (path_a == path_b and path_a or (path_a .. ' / ' .. path_b)) .. '…')
+  compare_poll(window, pane, sides, token, os.time())
+end
+
+-- input: 'path' or 'pathA :: pathB'; other_pane_id: nil = choose
+local function compare_start(window, pane, input, other_pane_id)
+  local path_a, path_b = compare_parse_paths(input)
+  if not path_a then
+    wezterm.log_info('compare: cancelled - empty path')
+    return
+  end
+  if other_pane_id then
+    local other = wezterm.mux.get_pane(other_pane_id)
+    if not other then
+      status_notice(window, 'The chosen pane is gone')
+      return
+    end
+    compare_run(window, pane, path_a, path_b, other)
+    return
+  end
+  local others = {}
+  for _, info in ipairs(pane:tab():panes_with_info()) do
+    if info.pane:pane_id() ~= pane:pane_id() then
+      table.insert(others, info)
+    end
+  end
+  if #others == 0 then
+    status_notice(window, 'This tab has only one pane')
+    return
+  end
+  if #others == 1 then
+    compare_run(window, pane, path_a, path_b, others[1].pane)
+    return
+  end
+  local choices = {}
+  for _, info in ipairs(others) do
+    table.insert(choices, {
+      id = tostring(info.pane:pane_id()),
+      label = info.index .. ': ' .. compare_pane_label(info.pane) .. ' — ' .. pane_short_cwd(info.pane),
+    })
+  end
+  window:perform_action(action.InputSelector {
+    title = 'Compare with which pane?',
+    choices = choices,
+    fuzzy = true,
+    action = wezterm.action_callback(function(win, p, id)
+      if not id then
+        wezterm.log_info('compare: cancelled - no pane chosen')
+        return
+      end
+      compare_start(win, pane, input, tonumber(id))
+    end),
+  }, pane)
+end
+
+local compare_file = wezterm.action_callback(function(window, pane)
+  window:perform_action(action.PromptInputLine {
+    description = 'Compare a file with another pane: path, or pathA :: pathB',
+    action = wezterm.action_callback(function(win, p, line)
+      if not line then
+        wezterm.log_info('compare: cancelled')
+        return
+      end
+      compare_start(win, pane, line, nil)
+    end),
+  }, pane)
+end)
 
 -- Entries start with a group name ("Sync:", "Pane:") so typing it lists the
 -- group together (the palette has no sections).
@@ -1926,7 +2163,9 @@ M._compare = {
   remote_command = compare_remote_command,
   extract = compare_extract,
   normalize_b64 = compare_normalize_b64,
+  has_end = compare_has_end,
   diff_script = compare_diff_script,
+  start = compare_start,
 }
 
 return M
