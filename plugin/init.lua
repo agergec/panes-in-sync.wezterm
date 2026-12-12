@@ -16,6 +16,8 @@
     main left, main top; disband a tab into one tab per pane.
   • Compare a file in two panes (servers reachable only interactively):
     base64 between marker lines, read back from the panes, diffed locally.
+  • Tab marks: boxed pane count in front of the title of tabs with 2+ panes, a zoom
+    glyph for a zoomed tab, ⟳ for a synced tab.
   • Status-bar notices (macOS blocks WezTerm's toast notifications).
   • Stronger dimming of inactive panes (optional).
 
@@ -123,29 +125,76 @@ end
 -- for tabs with 2+ panes: a single pane can't be zoomed in a visible way.
 local ZOOM_GLYPH = wezterm.nerdfonts.md_fullscreen
 
--- Pane count of a zoomed tab, nil when the tab isn't zoomed (or is gone)
-local function zoom_pane_count(tab_id)
-  local ok, count = pcall(function()
+-- Tabs with 2+ panes are easy to miss in the tab bar: M.tab_mark puts this
+-- glyph and the pane count in front of their title (option pane_count_mark)
+-- Boxed digit for the pane count (2..9); 10 or more panes show the "9+" box.
+-- A badge, so it does not read as part of the tab index next to it.
+local function pane_count_glyph(count)
+  if count > 9 then
+    return wezterm.nerdfonts.md_numeric_9_plus_box
+  end
+  return wezterm.nerdfonts['md_numeric_' .. tostring(count) .. '_box']
+end
+
+-- Set by M.apply_to_config from the pane_count_mark option
+local pane_count_mark_on = true
+
+-- Pane count of a tab and whether one of its panes is zoomed; 0, false when
+-- the tab is gone or the mux can't be asked
+local function tab_pane_state(tab_id)
+  local ok, count, zoomed = pcall(function()
     local tab = wezterm.mux.get_tab(tab_id)
     if not tab then
-      return nil
+      return 0, false
     end
     local infos = tab:panes_with_info()
-    if #infos < 2 then
-      return nil
-    end
     for _, info in ipairs(infos) do
       if info.is_zoomed then
-        return #infos
+        return #infos, true
       end
     end
-    return nil
+    return #infos, false
   end)
   if not ok then
     -- Not logged per call: format-tab-title runs for every tab on every repaint
+    return 0, false
+  end
+  return count or 0, zoomed or false
+end
+
+-- Pane count of a zoomed tab, nil when the tab isn't zoomed (or is gone)
+local function zoom_pane_count(tab_id)
+  local count, zoomed = tab_pane_state(tab_id)
+  if zoomed and count >= 2 then
+    return count
+  end
+  return nil
+end
+
+-- Mark cells for a tab with `count` panes (bold, then ResetAttributes so the
+-- title keeps the tab's colors), and their width in cells. With show_count:
+-- "<boxed N> " for 2+ panes, "<zoom> <boxed N> " when zoomed. Without: "<zoom> " for a
+-- zoomed tab only. nil when there is nothing to mark.
+local function pane_mark_cells(count, zoomed, show_count)
+  if (count or 0) < 2 then
     return nil
   end
-  return count
+  local text
+  if show_count then
+    text = pane_count_glyph(count) .. ' '
+    if zoomed then
+      text = ZOOM_GLYPH .. ' ' .. text
+    end
+  elseif zoomed then
+    text = ZOOM_GLYPH .. ' '
+  else
+    return nil
+  end
+  return {
+    { Attribute = { Intensity = 'Bold' } },
+    { Text = text },
+    'ResetAttributes',
+  }, wezterm.column_width(text)
 end
 
 -- Zoom / unzoom, then redraw the status at once instead of on the next tick
@@ -2039,6 +2088,9 @@ local DEFAULTS = {
   -- Dim inactive panes so the focused one stands out (WezTerm's default is
   -- saturation 0.9 / brightness 0.8); false leaves config.inactive_pane_hsb
   inactive_pane_hsb = { saturation = 0.7, brightness = 0.65 },
+  -- Grid glyph and pane count in front of the title of tabs with 2+ panes
+  -- (via M.tab_mark); false: only the zoom glyph of a zoomed tab
+  pane_count_mark = true,
   -- function(window, pane): redraw your right status now (optional)
   refresh_status = nil,
 }
@@ -2075,11 +2127,13 @@ function M.apply_to_config(c, opts)
   config = c
   local o = merged_opts(opts)
   refresh_status_fn = o.refresh_status
+  pane_count_mark_on = o.pane_count_mark ~= false
   wezterm.log_info('panes-in-sync: applying - layout=' .. (type(o.layout) == 'table' and 'custom' or tostring(o.layout))
     .. ' sync=' .. o.sync_toggle_key.mods .. '+' .. o.sync_toggle_key.key
     .. ' exclude=' .. o.sync_exclude_key.mods .. '+' .. o.sync_exclude_key.key
     .. ' move=' .. o.pane_move_key.mods .. '+' .. o.pane_move_key.key
     .. ' compare=' .. (o.compare_key and (o.compare_key.mods .. '+' .. o.compare_key.key) or 'off')
+    .. ' pane_count_mark=' .. tostring(pane_count_mark_on)
     .. ' palette=' .. tostring(o.command_palette)
     .. ' extra_entries=' .. tostring(#(o.extra_palette_entries or {})))
 
@@ -2208,11 +2262,13 @@ end
 -- zoom glyph for a zoomed tab. The second value is the width in cells.
 function M.tab_mark(tab_id)
   local cells, width = {}, 0
-  if zoom_pane_count(tab_id) then
-    table.insert(cells, { Attribute = { Intensity = 'Bold' } })
-    table.insert(cells, { Text = ZOOM_GLYPH .. ' ' })
-    table.insert(cells, 'ResetAttributes')
-    width = width + wezterm.column_width(ZOOM_GLYPH .. ' ')
+  local count, zoomed = tab_pane_state(tab_id)
+  local pane_cells, pane_width = pane_mark_cells(count, zoomed, pane_count_mark_on)
+  if pane_cells then
+    for _, c in ipairs(pane_cells) do
+      table.insert(cells, c)
+    end
+    width = width + pane_width
   end
   local slot = sync_tab_slot(tab_id)
   if slot then
@@ -2271,6 +2327,14 @@ M._compare = {
   has_end = compare_has_end,
   diff_script = compare_diff_script,
   start = compare_start,
+}
+
+-- Internals of the tab marks, exposed for tests/tab_mark_spec.lua
+M._tabmark = {
+  pane_mark = pane_mark_cells,
+  count_enabled = function()
+    return pane_count_mark_on
+  end,
 }
 
 return M

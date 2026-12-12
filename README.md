@@ -21,6 +21,7 @@ Synchronized input and pane management for [WezTerm](https://wezterm.org).
   - main on top
   - **disband**: every other pane to its own tab
 - **Compare a file in two panes.** For servers you can only reach interactively (PAM gateways, jump hosts) that can't reach each other. Give a path; the plugin prints the file in both panes as base64 between marker lines, reads it back from the panes and compares the bytes on your machine. Identical files get a notice; otherwise a side-by-side diff opens in a new tab (with [delta](https://github.com/dandavison/delta) if installed, else `diff -u`). Tabs vs spaces, trailing spaces and CRLF all show. See [Compare a file](#compare-a-file).
+- **Pane count on the tab.** A tab with 2 or more panes shows the count as a boxed number in front of its title (10 or more: a 9+ box), so split tabs don't go unnoticed. Turn it off with `pane_count_mark = false`.
 - **Zoom indicator.** When a pane is zoomed (it hides the other panes of its tab), the tab gets a 󰊓 mark and the status bar a `ZOOM 1/4` badge (1 of 4 panes visible).
 - **Status-bar notices.** Short messages appear in the right status bar; macOS blocks WezTerm's toast notifications.
 - **Inactive-pane dimming**, so the focused pane stands out (optional).
@@ -54,7 +55,7 @@ the plugin gives you helper functions to call from the handlers you already have
 
 ```lua
 wezterm.on('format-tab-title', function(tab, tabs, panes, cfg, hover, max_width)
-  local mark, width = pis.tab_mark(tab.tab_id) -- zoom / '⟳ ' cells and their width, or nil
+  local mark, width = pis.tab_mark(tab.tab_id) -- pane count / zoom / '⟳ ' cells and their width, or nil
   if not mark then
     return nil
   end
@@ -112,6 +113,7 @@ bind your zoom key to `pis.actions.zoom_toggle` instead of
 | `sync_mouse_wheel` | `true` | wheel scrolls all synced panes |
 | `command_palette` | `true` | register `augment-command-palette` |
 | `extra_palette_entries` | `{}` | your entries, listed between the Sync and Pane groups |
+| `pane_count_mark` | `true` | boxed pane count on tabs with 2+ panes; `false`: zoom mark only |
 | `inactive_pane_hsb` | `{ saturation = 0.7, brightness = 0.65 }` | `false` keeps yours |
 | `refresh_status` | `nil` | `function(window, pane)` for immediate status redraws |
 
