@@ -7,9 +7,10 @@
   • Sync input per tab (MobaXterm MultiExec / tmux synchronize-panes): every
     key typed goes to all panes of the tab. Each sync session gets its own
     color, unique across windows (window border, split lines, ⟳ tab mark,
-    SYNC status badge). Exclude a pane while syncing; the mouse wheel scrolls
-    all synced panes; typed keys jump every pane to the bottom. A sync-safe
-    command picker replaces the command palette while sync is on.
+    SYNC status badge). Exclude a pane while syncing (key or Cmd+Shift+click);
+    the mouse wheel scrolls all synced panes; typed keys jump every pane to the
+    bottom. A sync-safe command picker (pane swap included) replaces the
+    command palette while sync is on.
   • Pane mover: send this pane to a new tab / window, bring any pane next
     to this one, gather the tabs on the right into this tab.
   • Layouts for the panes of a tab: two columns, side by side, stacked, grid,
@@ -623,9 +624,94 @@ local function sync_targets(window, pane)
   return { pane }
 end
 
--- Status text: "⟳ SYNC", "⟳ SYNC 2/3" (2 of 3 panes get keys) or
--- "⟳ SYNC · excluded" (the focused pane is excluded).
+-- Sync-safe swap. WezTerm's pane picker (PaneSelect) is a modal: while the
+-- sync key table is active it catches every key, so the picker's labels can't
+-- be typed. WezTerm has no Lua or CLI call that swaps two panes, so:
+--   2 panes: rotating them IS the swap, sync stays on.
+--   3+ panes: sync input pauses (key table cleared, badge "SYNC PAUSED"),
+--     the picker opens, and sync_reconcile resumes it as soon as the panes'
+--     positions change (the swap happened), the active tab changes, or
+--     SWAP_PAUSE_TIMEOUT seconds pass (Esc in the picker is invisible to Lua).
+-- Pauses are per window, in a module local: a config reload drops them and
+-- sync resumes at once, the safe side.
+local SWAP_PAUSE_TIMEOUT = 10
+local swap_pauses = {}
+
+-- 'none' | 'select' (plain picker) | 'rotate' | 'pause'
+local function swap_plan(pane_count, sync_active)
+  if (pane_count or 0) < 2 then
+    return 'none'
+  end
+  if not sync_active then
+    return 'select'
+  end
+  if pane_count == 2 then
+    return 'rotate'
+  end
+  return 'pause'
+end
+
+-- Positions of the panes of a tab ("left,top=id;...", sorted)
+local function swap_signature(infos)
+  local parts = {}
+  for _, i in ipairs(infos or {}) do
+    table.insert(parts, string.format('%d,%d=%s', i.left or 0, i.top or 0, tostring(i.pane:pane_id())))
+  end
+  table.sort(parts)
+  return table.concat(parts, ';')
+end
+
+-- true (and why) when a pause should end
+local function swap_should_resume(pause, now, active_tab_id, signature)
+  if not pause then
+    return true, 'none'
+  end
+  if active_tab_id ~= pause.tab_id then
+    return true, 'tab_changed'
+  end
+  if signature ~= pause.signature then
+    return true, 'swapped'
+  end
+  if now - pause.since >= SWAP_PAUSE_TIMEOUT then
+    return true, 'timeout'
+  end
+  return false, nil
+end
+
+-- True while this window's sync input is paused for a swap; ends the pause
+-- (and logs why) once it should end
+local function swap_paused(window)
+  local wid = window:window_id()
+  local pause = swap_pauses[wid]
+  if not pause then
+    return false
+  end
+  local ok, resume, why = pcall(function()
+    local active = window:active_tab()
+    local tab = wezterm.mux.get_tab(pause.tab_id)
+    local sig = tab and swap_signature(tab:panes_with_info()) or ''
+    return swap_should_resume(pause, os.time(), active and active:tab_id() or nil, sig)
+  end)
+  if not ok then
+    wezterm.log_error('sync swap: pause check failed, resuming sync - window=' .. tostring(wid)
+      .. ' error=' .. tostring(resume))
+    resume, why = true, 'error'
+  end
+  if resume then
+    swap_pauses[wid] = nil
+    wezterm.log_info('sync swap: resuming sync input - window=' .. tostring(wid) .. ' reason=' .. tostring(why))
+    return false
+  end
+  return true
+end
+
+-- Status text: "⟳ SYNC", "⟳ SYNC 2/3" (2 of 3 panes get keys),
+-- "⟳ SYNC · excluded" (the focused pane is excluded) or
+-- "⟳ SYNC PAUSED · swap" (paused while the pane picker is open).
 local function sync_status_text(window, pane)
+  if swap_pauses[window:window_id()] then
+    return '⟳ SYNC PAUSED · swap'
+  end
   local tab = window:active_tab()
   if not tab then
     return '⟳ SYNC'
@@ -794,7 +880,7 @@ local function sync_reconcile(window, pane)
   local active = window:active_tab()
   local slot = active and sync_tab_slot(active:tab_id()) or nil
   local want_border = slot and sync_slot_color(window, slot) or nil
-  local want_table = sync_window_has_synced_tab(window)
+  local want_table = sync_window_has_synced_tab(window) and not swap_paused(window)
   local overrides = window:get_config_overrides() or {}
   local have_border = overrides.window_frame and overrides.window_frame.border_left_color or nil
   local table_active = window:active_key_table() == SYNC_TABLE
@@ -827,6 +913,8 @@ local sync_toggle = wezterm.action_callback(function(window, pane)
   end
   local turn_on = not sync_tab_is_on(tab)
   sync_set_tab(tab, turn_on)
+  -- The toggle key also ends a swap pause (resume or stay off, as asked)
+  swap_pauses[window:window_id()] = nil
   if not turn_on then
     -- Exclusions only live while the tab is synced
     for _, p in ipairs(tab:panes()) do
@@ -860,6 +948,59 @@ local sync_exclude_toggle = wezterm.action_callback(function(window, pane)
     refresh_status(window, pane)
   end)
 end)
+
+-- Swap the active pane with one picked in WezTerm's pane picker, also while
+-- syncing (see swap_plan). keep_focus: focus stays at this position.
+local function make_swap_action(keep_focus)
+  local mode = keep_focus and 'SwapWithActiveKeepFocus' or 'SwapWithActive'
+  return wezterm.action_callback(function(window, pane)
+    local tab = window:active_tab()
+    if not tab then
+      return
+    end
+    local panes = tab:panes()
+    local sync_active = window:active_key_table() == SYNC_TABLE
+    local plan = swap_plan(#panes, sync_active)
+    wezterm.log_info('sync swap: start - window=' .. tostring(window:window_id())
+      .. ' tab=' .. tostring(tab:tab_id()) .. ' pane=' .. tostring(pane:pane_id())
+      .. ' panes=' .. tostring(#panes) .. ' sync=' .. tostring(sync_active)
+      .. ' plan=' .. plan .. ' mode=' .. mode)
+    if plan == 'none' then
+      status_notice(window, 'Only one pane in this tab')
+      return
+    end
+    if plan == 'select' then
+      window:perform_action(action.PaneSelect { mode = mode }, pane)
+      return
+    end
+    if plan == 'rotate' then
+      local other = panes[1]:pane_id() == pane:pane_id() and panes[2] or panes[1]
+      window:perform_action(action.RotatePanes 'Clockwise', pane)
+      -- Rotation does not say where focus lands: set it the way the mode does
+      local ok, err = pcall(function()
+        if keep_focus then
+          other:activate()
+        else
+          pane:activate()
+        end
+      end)
+      if not ok then
+        wezterm.log_error('sync swap: focus after rotate failed - ' .. tostring(err))
+      end
+      return
+    end
+    swap_pauses[window:window_id()] = {
+      tab_id = tab:tab_id(),
+      signature = swap_signature(tab:panes_with_info()),
+      since = os.time(),
+    }
+    window:perform_action(action.ClearKeyTableStack, pane)
+    window:perform_action(action.PaneSelect { mode = mode }, pane)
+    refresh_status(window, pane)
+  end)
+end
+local swap_with_active = make_swap_action(false)
+local swap_keep_focus = make_swap_action(true)
 
 -- Mouse wheel while syncing: scroll the scrollback of all target panes
 -- together, with the same rules as typing (synced tab, not zoomed, hovered
@@ -1969,14 +2110,16 @@ local function own_palette_tail()
   }
 end
 
--- Swapping uses WezTerm's pane picker, a modal like the palette itself, so it
--- cannot be typed into while sync is on: palette only, not the sync picker.
+-- Swapping uses WezTerm's pane picker, a modal like the palette itself. Its
+-- actions are sync-safe (see swap_plan), so the sync picker lists them too;
+-- they stay out of M.palette_entries so configs that build their own palette
+-- keep the old split.
 local function own_palette_only()
   return {
     { brief = 'Pane: swap with another pane (pick it)', icon = 'md_swap_horizontal_bold',
-      action = action.PaneSelect { mode = 'SwapWithActive' } },
+      action = swap_with_active },
     { brief = 'Pane: swap with another pane, keep focus here', icon = 'md_swap_horizontal_variant',
-      action = action.PaneSelect { mode = 'SwapWithActiveKeepFocus' } },
+      action = swap_keep_focus },
   }
 end
 
@@ -2080,6 +2223,10 @@ local DEFAULTS = {
   command_palette_key = { key = 'P', mods = IS_MAC and 'CMD|SHIFT' or 'CTRL|SHIFT' },
   -- Mouse wheel scrolls all synced panes together
   sync_mouse_wheel = true,
+  -- While syncing, a click with these mods excludes / includes the clicked
+  -- pane (like sync_exclude_key, without focusing it first). Shift also
+  -- bypasses mouse reporting, so it works over vim / htop. false: off
+  sync_exclude_click = { mods = IS_MAC and 'CMD|SHIFT' or 'CTRL|SHIFT' },
   -- Register 'augment-command-palette' with the plugin's entries plus
   -- extra_palette_entries (false: build the palette yourself, see
   -- M.palette_entries)
@@ -2118,7 +2265,8 @@ function M.palette_entries(extra)
   return list
 end
 
--- Palette-only entries (modal pickers that cannot be used while syncing)
+-- Palette-only entries: the pane swaps (sync-safe, but not part of
+-- M.palette_entries)
 function M.palette_only_entries()
   return own_palette_only()
 end
@@ -2134,6 +2282,7 @@ function M.apply_to_config(c, opts)
     .. ' move=' .. o.pane_move_key.mods .. '+' .. o.pane_move_key.key
     .. ' compare=' .. (o.compare_key and (o.compare_key.mods .. '+' .. o.compare_key.key) or 'off')
     .. ' pane_count_mark=' .. tostring(pane_count_mark_on)
+    .. ' exclude_click=' .. (o.sync_exclude_click and o.sync_exclude_click.mods or 'off')
     .. ' palette=' .. tostring(o.command_palette)
     .. ' extra_entries=' .. tostring(#(o.extra_palette_entries or {})))
 
@@ -2160,6 +2309,16 @@ function M.apply_to_config(c, opts)
     table.insert(config.mouse_bindings, { event = { Down = { streak = 1, button = { WheelDown = 1 } } }, mods = 'NONE', action = sync_wheel })
   end
 
+  if o.sync_exclude_click then
+    -- Down toggles; Up is bound to Nop so no default click action runs too.
+    -- WezTerm hands the binding the pane under the mouse.
+    config.mouse_bindings = config.mouse_bindings or {}
+    table.insert(config.mouse_bindings, { event = { Down = { streak = 1, button = 'Left' } },
+      mods = o.sync_exclude_click.mods, action = sync_exclude_toggle })
+    table.insert(config.mouse_bindings, { event = { Up = { streak = 1, button = 'Left' } },
+      mods = o.sync_exclude_click.mods, action = action.Nop })
+  end
+
   if o.inactive_pane_hsb then
     config.inactive_pane_hsb = o.inactive_pane_hsb
   end
@@ -2179,7 +2338,13 @@ function M.apply_to_config(c, opts)
   end
 
   -- Point the command palette key at the picker-aware callback
-  local picker = make_command_palette_or_picker(entries)
+  local picker_entries = {}
+  for _, group in ipairs({ entries, own_palette_only() }) do
+    for _, e in ipairs(group) do
+      table.insert(picker_entries, e)
+    end
+  end
+  local picker = make_command_palette_or_picker(picker_entries)
   local found = false
   for _, k in ipairs(config.keys) do
     if (k.key == o.command_palette_key.key or (not IS_MAC and k.key == o.command_palette_key.key:lower()))
@@ -2309,6 +2474,8 @@ M.actions = {
   layout_picker = pane_layout_picker,
   zoom_toggle = zoom_toggle,
   compare_file = compare_file,
+  swap_with_active = swap_with_active,
+  swap_keep_focus = swap_keep_focus,
 }
 
 -- Lay out the active tab: kind = two_columns | side_by_side | stacked | grid
@@ -2327,6 +2494,20 @@ M._compare = {
   has_end = compare_has_end,
   diff_script = compare_diff_script,
   start = compare_start,
+}
+
+-- Internals of the sync-safe swap, exposed for tests/sync_mouse_swap_spec.lua
+M._swap = {
+  plan = swap_plan,
+  signature = swap_signature,
+  should_resume = swap_should_resume,
+  timeout = SWAP_PAUSE_TIMEOUT,
+  status_text = function(window, pane)
+    return sync_status_text(window, pane)
+  end,
+  set_pause = function(window_id, pause)
+    swap_pauses[window_id] = pause
+  end,
 }
 
 -- Internals of the tab marks, exposed for tests/tab_mark_spec.lua

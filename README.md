@@ -4,10 +4,10 @@ Synchronized input and pane management for [WezTerm](https://wezterm.org).
 
 - **Sync input per tab.** Every key you type goes to all panes of the tab, like MobaXterm MultiExec or tmux `synchronize-panes`.
   - Each sync session gets its own color, unique across windows. The color shows in the window border, the split lines, a `⟳` tab mark and a SYNC badge in the status bar.
-  - Exclude a pane while syncing (it gets a tinted background).
+  - Exclude a pane while syncing (it gets a tinted background): its key, or Cmd+Shift+click on the pane.
   - The mouse wheel scrolls all synced panes together.
   - Typed keys jump every pane back to the bottom.
-  - While sync is on, the command palette key opens a sync-safe command list.
+  - While sync is on, the command palette key opens a sync-safe command list, pane swap included.
 - **Pane mover.** One filterable list to:
   - send this pane to a new tab, a new window or another window;
   - bring any pane next to this one, on the side you pick;
@@ -81,6 +81,7 @@ override change clears WezTerm's key table stack.
 |---|---|---|
 | `Cmd+Shift+E` | `Ctrl+Shift+E` | Sync input on/off for this tab |
 | `Cmd+Shift+X` | `Ctrl+Shift+O` | While syncing: exclude / include this pane |
+| `Cmd+Shift+click` | `Ctrl+Shift+click` | While syncing: exclude / include the clicked pane |
 | `Cmd+Shift+J` | `Ctrl+Shift+J` | Pane mover: send / bring / gather / layouts |
 | `Cmd+Shift+K` | `Ctrl+Shift+Y` | Compare a file with another pane |
 | `Cmd+Shift+P` | `Ctrl+Shift+P` | Command palette (sync-safe list while syncing) |
@@ -90,7 +91,10 @@ takes, so Ctrl+Shift is the default there. Exclude uses O because
 `Ctrl+Shift+X` is WezTerm's copy mode, and compare uses Y because
 `Ctrl+Shift+K` clears the scrollback.
 
-The palette also has the layouts, gather, disband, pane rotation and swap.
+The palette also has the layouts, gather, disband, pane rotation and swap. Swap works while
+syncing too: in a 2-pane tab it swaps at once; with 3 or more panes sync pauses
+(`SYNC PAUSED · swap`) while WezTerm's pane picker is open, and resumes when the panes have
+swapped, or at the latest 10 seconds later if you close the picker with Esc.
 
 To have the ZOOM badge appear at once instead of on the next status tick,
 bind your zoom key to `pis.actions.zoom_toggle` instead of
@@ -111,6 +115,7 @@ bind your zoom key to `pis.actions.zoom_toggle` instead of
 | `compare_key` | `{ key = 'K', mods = 'CMD\|SHIFT' }` | `false`: no key binding |
 | `command_palette_key` | `{ key = 'P', mods = 'CMD\|SHIFT' }` | existing binding is redirected, or added |
 | `sync_mouse_wheel` | `true` | wheel scrolls all synced panes |
+| `sync_exclude_click` | `{ mods = 'CMD\|SHIFT' }` | click with these mods excludes / includes a pane while syncing; `false`: off |
 | `command_palette` | `true` | register `augment-command-palette` |
 | `extra_palette_entries` | `{}` | your entries, listed between the Sync and Pane groups |
 | `pane_count_mark` | `true` | boxed pane count on tabs with 2+ panes; `false`: zoom mark only |
@@ -118,7 +123,8 @@ bind your zoom key to `pis.actions.zoom_toggle` instead of
 | `refresh_status` | `nil` | `function(window, pane)` for immediate status redraws |
 
 Also exported: `pis.actions` (`sync_toggle`, `sync_exclude_toggle`,
-`pane_move`, `gather_right`, `layout_picker`, `zoom_toggle`, `compare_file`), `pis.apply_layout(window,
+`pane_move`, `gather_right`, `layout_picker`, `zoom_toggle`, `compare_file`, `swap_with_active`,
+`swap_keep_focus`), `pis.apply_layout(window,
 pane, kind, gather_right)`, `pis.notice(window, text)`,
 `pis.palette_entries(extra)` and `pis.palette_only_entries()`.
 
