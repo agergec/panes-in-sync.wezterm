@@ -2235,7 +2235,7 @@ local DEFAULTS = {
   -- Dim inactive panes so the focused one stands out (WezTerm's default is
   -- saturation 0.9 / brightness 0.8); false leaves config.inactive_pane_hsb
   inactive_pane_hsb = { saturation = 0.7, brightness = 0.65 },
-  -- Grid glyph and pane count in front of the title of tabs with 2+ panes
+  -- Boxed pane count (2-9, 9+) in front of the title of tabs with 2+ panes
   -- (via M.tab_mark); false: only the zoom glyph of a zoomed tab
   pane_count_mark = true,
   -- function(window, pane): redraw your right status now (optional)
