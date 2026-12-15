@@ -6,8 +6,8 @@
 
   • Sync input per tab (MobaXterm MultiExec / tmux synchronize-panes): every
     key typed goes to all panes of the tab. Each sync session gets its own
-    color, unique across windows (window border, split lines, ⟳ tab mark,
-    SYNC status badge). Exclude a pane while syncing (key or Cmd+Shift+click);
+    color, unique across windows (tab title, split lines, SYNC status
+    badge; optional window border and ⟳ tab mark). Exclude a pane while syncing (key or Cmd+Shift+click);
     the mouse wheel scrolls all synced panes; typed keys jump every pane to the
     bottom. A sync-safe command picker (pane swap included) replaces the
     command palette while sync is on.
@@ -18,7 +18,7 @@
   • Compare a file in two panes (servers reachable only interactively):
     base64 between marker lines, read back from the panes, diffed locally.
   • Tab marks: boxed pane count in front of the title of tabs with 2+ panes, a zoom
-    glyph for a zoomed tab, ⟳ for a synced tab.
+    glyph for a zoomed tab, the session color for a synced tab.
   • Status-bar notices (macOS blocks WezTerm's toast notifications).
   • Stronger dimming of inactive panes (optional).
 
@@ -137,8 +137,11 @@ local function pane_count_glyph(count)
   return wezterm.nerdfonts['md_numeric_' .. tostring(count) .. '_box']
 end
 
--- Set by M.apply_to_config from the pane_count_mark option
+-- Set by M.apply_to_config from the pane_count_mark, sync_tab_icon and
+-- sync_border options
 local pane_count_mark_on = true
+local sync_tab_icon_on = false
+local sync_border_on = false
 
 -- Pane count of a tab and whether one of its panes is zoomed; 0, false when
 -- the tab is gone or the mux can't be asked
@@ -220,7 +223,7 @@ end)
 -- the key table stays active while ANY tab of the window is synced, and every
 -- key checks at press time whether the active tab is synced; if not, the key
 -- goes to the focused pane only. Typing is therefore always routed right
--- immediately; only the window border / status catch up on the next status
+-- immediately; only the colors / status catch up on the next status
 -- tick (sync_reconcile, at most ~1s).
 --
 -- The characters to mirror depend on the keyboard layout (SYNC_LAYOUTS
@@ -469,7 +472,7 @@ end
 local sync_scheme_ansi = {}
 
 -- Concrete color string of a slot in the window's current scheme (for the
--- window border, which takes no palette names)
+-- split lines and window border, which take no palette names)
 local function sync_slot_color(window, slot)
   local overrides = window:get_config_overrides() or {}
   local scheme = overrides.color_scheme or config.color_scheme or ''
@@ -979,12 +982,20 @@ local function restore_padding(window, overrides)
   end
 end
 
--- Window border and pane split lines while the active tab is synced, in
--- that session's color (nil = no border, theme split color). Other overrides
--- (the light/dark toggle) are kept.
+-- Remove the border, if this plugin drew one
+local function remove_border(window, overrides)
+  if overrides.window_frame and overrides.window_frame.border_left_color then
+    overrides.window_frame = nil
+  end
+  restore_padding(window, overrides)
+end
+
+-- Pane split lines, and the window border with option sync_border, while the
+-- active tab is synced, in that session's color (nil = no border, theme split
+-- color). Other overrides (the light/dark toggle) are kept.
 local function sync_border(window, red)
   local overrides = window:get_config_overrides() or {}
-  if red then
+  if red and sync_border_on then
     local ok, geometry, state = pcall(frame_for_window, window, overrides)
     if ok and geometry then
       overrides.window_padding = geometry.padding
@@ -1007,44 +1018,55 @@ local function sync_border(window, red)
       border_top_color = red,
       border_bottom_color = red,
     }
+  else
+    remove_border(window, overrides)
+  end
+  if red then
     overrides.colors = overrides.colors or {}
     overrides.colors.split = red
-  else
-    overrides.window_frame = nil
-    restore_padding(window, overrides)
-    if overrides.colors then
-      overrides.colors.split = nil
-      if next(overrides.colors) == nil then
-        overrides.colors = nil
-      end
+  elseif overrides.colors then
+    overrides.colors.split = nil
+    if next(overrides.colors) == nil then
+      overrides.colors = nil
     end
   end
   window:set_config_overrides(overrides)
 end
 
+-- Whether sync_border has to run for this color (nil = not synced). Comparing
+-- colors (not just on/off) also repaints on a switch between two synced tabs
+-- and after the light/dark toggle.
+local function sync_needs_redraw(window, want)
+  local overrides = window:get_config_overrides() or {}
+  if want ~= (overrides.colors and overrides.colors.split or nil) then
+    return true
+  end
+  local have_border = overrides.window_frame and overrides.window_frame.border_left_color or nil
+  -- Differs when the sync_border option changed while a tab was synced
+  if have_border ~= (sync_border_on and want or nil) then
+    return true
+  end
+  -- A new font size changes the cell, so the border is measured again
+  return have_border ~= nil and frame_is_stale(window)
+end
+
 -- Bring the window in line with the per-tab sync state:
---   border on   <=> the active tab is synced
+--   split color (and border) <=> the active tab is synced
 --   key table on <=> any tab of this window is synced
 -- Order matters: changing config overrides reloads the window config, and a
--- reload clears the key table stack. So the border (an override) is set
+-- reload clears the key table stack. So the colors (overrides) are set
 -- BEFORE the key table is pushed; both requests are processed in order.
 -- The push uses replace_current so a repeated push never stacks a second
 -- copy, and turning off clears the whole stack for the same reason.
 local function sync_reconcile(window, pane)
-  -- The border color is the active tab's session color; comparing colors
-  -- (not just on/off) also repaints it on a switch between two synced tabs
-  -- and after the light/dark toggle
   local active = window:active_tab()
   local slot = active and sync_tab_slot(active:tab_id()) or nil
-  local want_border = slot and sync_slot_color(window, slot) or nil
+  local want_color = slot and sync_slot_color(window, slot) or nil
   local want_table = sync_window_has_synced_tab(window) and not swap_paused(window)
-  local overrides = window:get_config_overrides() or {}
-  local have_border = overrides.window_frame and overrides.window_frame.border_left_color or nil
   local table_active = window:active_key_table() == SYNC_TABLE
-  -- A new font size changes the cell, so the border is measured again
-  local redraw = want_border ~= have_border or (want_border ~= nil and frame_is_stale(window))
+  local redraw = sync_needs_redraw(window, want_color)
   if redraw then
-    sync_border(window, want_border)
+    sync_border(window, want_color)
     table_active = false -- the override change clears the stack
   end
   if want_table and not table_active then
@@ -1059,7 +1081,7 @@ local function sync_reconcile(window, pane)
   end
   if redraw then
     wezterm.log_info('sync reconciled - window=' .. tostring(window:window_id())
-      .. ' border=' .. tostring(want_border) .. ' slot=' .. tostring(slot)
+      .. ' color=' .. tostring(want_color) .. ' border=' .. tostring(sync_border_on) .. ' slot=' .. tostring(slot)
       .. ' key_table=' .. tostring(want_table))
   end
 end
@@ -2397,6 +2419,12 @@ local DEFAULTS = {
   -- Boxed pane count (2-9, 9+) in front of the title of tabs with 2+ panes
   -- (via M.tab_mark); false: only the zoom glyph of a zoomed tab
   pane_count_mark = true,
+  -- A synced tab's title is always drawn in the session color; true also
+  -- puts a "⟳ " mark in front of it (via M.tab_mark)
+  sync_tab_icon = false,
+  -- true: draw a window border in the session color while the active tab is
+  -- synced (the split lines get the color either way)
+  sync_border = false,
   -- function(window, pane): redraw your right status now (optional)
   refresh_status = nil,
 }
@@ -2435,12 +2463,16 @@ function M.apply_to_config(c, opts)
   local o = merged_opts(opts)
   refresh_status_fn = o.refresh_status
   pane_count_mark_on = o.pane_count_mark ~= false
+  sync_tab_icon_on = o.sync_tab_icon == true
+  sync_border_on = o.sync_border == true
   wezterm.log_info('panes-in-sync: applying - layout=' .. (type(o.layout) == 'table' and 'custom' or tostring(o.layout))
     .. ' sync=' .. o.sync_toggle_key.mods .. '+' .. o.sync_toggle_key.key
     .. ' exclude=' .. o.sync_exclude_key.mods .. '+' .. o.sync_exclude_key.key
     .. ' move=' .. o.pane_move_key.mods .. '+' .. o.pane_move_key.key
     .. ' compare=' .. (o.compare_key and (o.compare_key.mods .. '+' .. o.compare_key.key) or 'off')
     .. ' pane_count_mark=' .. tostring(pane_count_mark_on)
+    .. ' sync_tab_icon=' .. tostring(sync_tab_icon_on)
+    .. ' sync_border=' .. tostring(sync_border_on)
     .. ' exclude_click=' .. (o.sync_exclude_click and o.sync_exclude_click.mods or 'off')
     .. ' palette=' .. tostring(o.command_palette)
     .. ' extra_entries=' .. tostring(#(o.extra_palette_entries or {})))
@@ -2584,7 +2616,7 @@ end
 -- Cells and width of the marks; slot = the tab's sync color slot or nil.
 -- The fancy tab bar draws the whole title in the color of its first
 -- character, so on a synced tab the pane count gets the session color too.
-local function tab_mark_cells(count, zoomed, show_count, slot)
+local function tab_mark_cells(count, zoomed, show_count, slot, show_icon)
   local cells, width = {}, 0
   local pane_cells, pane_width = pane_mark_cells(count, zoomed, show_count)
   if pane_cells and slot then
@@ -2598,23 +2630,27 @@ local function tab_mark_cells(count, zoomed, show_count, slot)
   end
   if slot then
     table.insert(cells, { Foreground = { AnsiColor = sync_color_entry(slot).name } })
-    table.insert(cells, { Attribute = { Intensity = 'Bold' } })
-    table.insert(cells, { Text = '⟳ ' })
-    table.insert(cells, 'ResetAttributes')
-    width = width + 2
+    -- Without the icon the color cell comes last: it colors the title text
+    if show_icon then
+      table.insert(cells, { Attribute = { Intensity = 'Bold' } })
+      table.insert(cells, { Text = '⟳ ' })
+      table.insert(cells, 'ResetAttributes')
+      width = width + 2
+    end
   end
-  if width == 0 then
+  if #cells == 0 then
     return nil
   end
   return cells, width
 end
 
 -- Mark cells for the front of a tab title in 'format-tab-title', nil when
--- the tab needs none: "⟳ " in the session color for a synced tab, and the
+-- the tab needs none: the session color for a synced tab (with a "⟳ " mark
+-- when option sync_tab_icon is on; the width can be 0 without it), and the
 -- zoom glyph for a zoomed tab. The second value is the width in cells.
 function M.tab_mark(tab_id)
   local count, zoomed = tab_pane_state(tab_id)
-  return tab_mark_cells(count, zoomed, pane_count_mark_on, sync_tab_slot(tab_id))
+  return tab_mark_cells(count, zoomed, pane_count_mark_on, sync_tab_slot(tab_id), sync_tab_icon_on)
 end
 
 -- Call after window:set_config_overrides() (e.g. a light/dark toggle): the
@@ -2670,6 +2706,7 @@ M._frame = {
   set = sync_border,
   stale = frame_is_stale,
   color = sync_slot_color,
+  needs_redraw = sync_needs_redraw,
 }
 
 -- Internals of the sync-safe swap, exposed for tests/sync_mouse_swap_spec.lua
@@ -2692,6 +2729,9 @@ M._tabmark = {
   cells = tab_mark_cells,
   count_enabled = function()
     return pane_count_mark_on
+  end,
+  icon_enabled = function()
+    return sync_tab_icon_on
   end,
 }
 

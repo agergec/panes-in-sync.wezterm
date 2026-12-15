@@ -3,7 +3,7 @@
 Synchronized input and pane management for [WezTerm](https://wezterm.org).
 
 - **Sync input per tab.** Every key you type goes to all panes of the tab, like MobaXterm MultiExec or tmux `synchronize-panes`.
-  - Each sync session gets its own color, unique across windows. The color shows in the window border, the split lines, a `⟳` tab mark and a SYNC badge in the status bar. The border uses space from the window padding, so panes keep their size.
+  - Each sync session gets its own color, unique across windows. The color shows in the tab title, the split lines and a SYNC badge in the status bar. Optional: a window border (`sync_border = true`; it uses space from the window padding, so panes keep their size) and a `⟳` mark on the tab (`sync_tab_icon = true`).
   - Exclude a pane while syncing (it gets a tinted background): its key, or Cmd+Shift+click on the pane.
   - The mouse wheel scrolls all synced panes together.
   - Typed keys jump every pane back to the bottom.
@@ -55,7 +55,7 @@ the plugin gives you helper functions to call from the handlers you already have
 
 ```lua
 wezterm.on('format-tab-title', function(tab, tabs, panes, cfg, hover, max_width)
-  local mark, width = pis.tab_mark(tab.tab_id) -- pane count / zoom / '⟳ ' cells and their width, or nil
+  local mark, width = pis.tab_mark(tab.tab_id) -- pane count / zoom / sync color cells and their width, or nil
   if not mark then
     return nil
   end
@@ -119,6 +119,8 @@ bind your zoom key to `pis.actions.zoom_toggle` instead of
 | `command_palette` | `true` | register `augment-command-palette` |
 | `extra_palette_entries` | `{}` | your entries, listed between the Sync and Pane groups |
 | `pane_count_mark` | `true` | boxed pane count on tabs with 2+ panes; `false`: zoom mark only |
+| `sync_tab_icon` | `false` | `true`: also put a `⟳` mark in front of a synced tab's title (the title has the session color either way) |
+| `sync_border` | `false` | `true`: draw a window border in the session color while the active tab is synced |
 | `inactive_pane_hsb` | `{ saturation = 0.7, brightness = 0.65 }` | `false` keeps yours |
 | `refresh_status` | `nil` | `function(window, pane)` for immediate status redraws |
 

@@ -175,6 +175,53 @@ tests.color_of_builtin_scheme_is_unchanged = function()
   eq(w.config_reads, 0, 'config not read')
 end
 
+-- Option sync_border (off by default)
+
+local function border_option(value)
+  pis.apply_to_config({ keys = {} }, { command_palette = false, sync_border = value })
+end
+
+tests.option_border_is_off_by_default = function()
+  border_option(nil)
+  local w = fake_window(CELLS)
+  F.set(w, 'red')
+  eq(w.ov.window_frame, nil, 'frame')
+  eq(w.ov.window_padding, nil, 'padding')
+  eq(w.ov.colors.split, 'red', 'split lines keep the color')
+  F.set(w, nil)
+  eq(w.ov.colors, nil, 'colors after off')
+end
+
+tests.option_redraw_only_when_something_changed = function()
+  for _, on in ipairs({ true, false }) do
+    border_option(on)
+    local w = fake_window(CELLS)
+    eq(F.needs_redraw(w, nil), false, 'not synced')
+    eq(F.needs_redraw(w, 'red'), true, 'sync turned on')
+    F.set(w, 'red')
+    eq(F.needs_redraw(w, 'red'), false, 'unchanged')
+    eq(F.needs_redraw(w, 'blue'), true, 'other session')
+    eq(F.needs_redraw(w, nil), true, 'sync turned off')
+    F.set(w, nil)
+    eq(F.needs_redraw(w, nil), false, 'off')
+  end
+end
+
+tests.option_change_while_synced_is_applied = function()
+  border_option(true)
+  local w = fake_window(CELLS)
+  F.set(w, 'red')
+  border_option(false)
+  eq(F.needs_redraw(w, 'red'), true, 'border still drawn')
+  F.set(w, 'red')
+  eq(w.ov.window_frame, nil, 'frame')
+  eq(w.ov.window_padding, nil, 'padding')
+  border_option(true)
+  eq(F.needs_redraw(w, 'red'), true, 'border missing')
+  F.set(w, 'red')
+  pad_eq(w.ov.window_padding, 11, 11, 36, 13)
+end
+
 local names = {}
 for name in pairs(tests) do
   table.insert(names, name)
@@ -182,6 +229,7 @@ end
 table.sort(names)
 local failed = 0
 for _, name in ipairs(names) do
+  pis.apply_to_config({ keys = {} }, { command_palette = false, sync_border = true })
   local ok, err = pcall(tests[name])
   if not ok then
     failed = failed + 1

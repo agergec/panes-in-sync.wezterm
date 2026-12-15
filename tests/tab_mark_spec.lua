@@ -110,19 +110,49 @@ local function color_of_first_text(cells)
   end
 end
 
-tests.synced_single_pane_starts_in_sync_color = function()
-  eq(color_of_first_text(T.cells(1, false, true, 1)) ~= nil, true, 'colored')
+-- T.cells(count, zoomed, show_count, slot, show_icon)
+
+tests.synced_tabs_start_in_the_sync_color = function()
+  for _, icon in ipairs({ true, false }) do
+    local want = color_of_first_text(T.cells(1, false, true, 2, true))
+    eq(want ~= nil, true, 'colored')
+    for _, count in ipairs({ 1, 3 }) do
+      local cells = T.cells(count, count == 3, true, 2, icon)
+      -- the title text that format-tab-title adds
+      table.insert(cells, { Text = 'title' })
+      eq(color_of_first_text(cells), want, 'count ' .. count .. ' icon ' .. tostring(icon))
+    end
+  end
 end
 
-tests.synced_split_tab_starts_in_the_same_color = function()
-  local want = color_of_first_text(T.cells(1, false, true, 2))
-  eq(color_of_first_text(T.cells(3, false, true, 2)), want, 'count first')
-  eq(color_of_first_text(T.cells(3, true, true, 2)), want, 'zoomed')
-  eq(text_of(T.cells(3, false, true, 2)), nf.md_numeric_3_box .. ' ⟳ ', 'text')
+tests.sync_icon_on_shows_the_mark = function()
+  eq(text_of(T.cells(1, false, true, 1, true)), '⟳ ', 'single')
+  eq(text_of(T.cells(3, false, true, 1, true)), nf.md_numeric_3_box .. ' ⟳ ', 'split')
+end
+
+tests.sync_icon_off_shows_no_mark = function()
+  local cells, width = T.cells(1, false, true, 1, false)
+  eq(text_of(cells), '', 'single')
+  eq(width, 0, 'width')
+  eq(text_of(T.cells(3, false, true, 1, false)), nf.md_numeric_3_box .. ' ', 'split')
+end
+
+tests.sync_icon_off_keeps_the_title_colored_after_the_count = function()
+  local cells = T.cells(3, false, true, 1, false)
+  eq(type(cells[#cells]) == 'table' and cells[#cells].Foreground ~= nil, true, 'last cell sets the color')
+end
+
+tests.sync_icon_is_off_by_default = function()
+  pis.apply_to_config({ keys = {} }, { command_palette = false })
+  eq(T.icon_enabled(), false, 'default')
+  pis.apply_to_config({ keys = {} }, { command_palette = false, sync_tab_icon = true })
+  eq(T.icon_enabled(), true, 'on')
+  pis.apply_to_config({ keys = {} }, { command_palette = false })
 end
 
 tests.unsynced_split_tab_has_no_color = function()
-  eq(color_of_first_text(T.cells(3, false, true, nil)), nil, 'color')
+  eq(color_of_first_text(T.cells(3, false, true, nil, true)), nil, 'color')
+  eq(T.cells(1, false, true, nil, false), nil, 'single')
 end
 
 local names = {}
