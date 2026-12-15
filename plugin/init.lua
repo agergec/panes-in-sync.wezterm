@@ -2575,20 +2575,21 @@ function M.status_cells(window, pane)
   return cells
 end
 
--- Mark cells for the front of a tab title in 'format-tab-title', nil when
--- the tab needs none: "⟳ " in the session color for a synced tab, and the
--- zoom glyph for a zoomed tab. The second value is the width in cells.
-function M.tab_mark(tab_id)
+-- Cells and width of the marks; slot = the tab's sync color slot or nil.
+-- The fancy tab bar draws the whole title in the color of its first
+-- character, so on a synced tab the pane count gets the session color too.
+local function tab_mark_cells(count, zoomed, show_count, slot)
   local cells, width = {}, 0
-  local count, zoomed = tab_pane_state(tab_id)
-  local pane_cells, pane_width = pane_mark_cells(count, zoomed, pane_count_mark_on)
+  local pane_cells, pane_width = pane_mark_cells(count, zoomed, show_count)
+  if pane_cells and slot then
+    table.insert(cells, { Foreground = { AnsiColor = sync_color_entry(slot).name } })
+  end
   if pane_cells then
     for _, c in ipairs(pane_cells) do
       table.insert(cells, c)
     end
     width = width + pane_width
   end
-  local slot = sync_tab_slot(tab_id)
   if slot then
     table.insert(cells, { Foreground = { AnsiColor = sync_color_entry(slot).name } })
     table.insert(cells, { Attribute = { Intensity = 'Bold' } })
@@ -2600,6 +2601,14 @@ function M.tab_mark(tab_id)
     return nil
   end
   return cells, width
+end
+
+-- Mark cells for the front of a tab title in 'format-tab-title', nil when
+-- the tab needs none: "⟳ " in the session color for a synced tab, and the
+-- zoom glyph for a zoomed tab. The second value is the width in cells.
+function M.tab_mark(tab_id)
+  local count, zoomed = tab_pane_state(tab_id)
+  return tab_mark_cells(count, zoomed, pane_count_mark_on, sync_tab_slot(tab_id))
 end
 
 -- Call after window:set_config_overrides() (e.g. a light/dark toggle): the
@@ -2673,6 +2682,7 @@ M._swap = {
 -- Internals of the tab marks, exposed for tests/tab_mark_spec.lua
 M._tabmark = {
   pane_mark = pane_mark_cells,
+  cells = tab_mark_cells,
   count_enabled = function()
     return pane_count_mark_on
   end,

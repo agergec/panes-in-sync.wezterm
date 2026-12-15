@@ -98,6 +98,33 @@ tests.unknown_tab_has_no_mark = function()
   eq(pis.tab_mark(987654), nil, 'cells')
 end
 
+-- WezTerm's fancy tab bar colors the whole title like its first character
+local function color_of_first_text(cells)
+  local color
+  for _, c in ipairs(cells or {}) do
+    if type(c) == 'table' and c.Foreground then
+      color = c.Foreground.AnsiColor
+    elseif type(c) == 'table' and c.Text then
+      return color
+    end
+  end
+end
+
+tests.synced_single_pane_starts_in_sync_color = function()
+  eq(color_of_first_text(T.cells(1, false, true, 1)) ~= nil, true, 'colored')
+end
+
+tests.synced_split_tab_starts_in_the_same_color = function()
+  local want = color_of_first_text(T.cells(1, false, true, 2))
+  eq(color_of_first_text(T.cells(3, false, true, 2)), want, 'count first')
+  eq(color_of_first_text(T.cells(3, true, true, 2)), want, 'zoomed')
+  eq(text_of(T.cells(3, false, true, 2)), nf.md_numeric_3_box .. ' ⟳ ', 'text')
+end
+
+tests.unsynced_split_tab_has_no_color = function()
+  eq(color_of_first_text(T.cells(3, false, true, nil)), nil, 'color')
+end
+
 local names = {}
 for name in pairs(tests) do
   table.insert(names, name)
