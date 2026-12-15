@@ -835,17 +835,167 @@ local function sync_key_table(keys, layout)
   return t
 end
 
+-- The border takes its space from the window padding, so the panes keep
+-- their size when sync is turned on or off. Both are set in whole pixels:
+-- with 'cell' units WezTerm rounds border and padding separately, which can
+-- still add or drop a column.
+local FRAME_X_CELLS = 0.4
+local FRAME_Y_CELLS = 0.2
+
+-- Pixels of a window_padding value (number = px, or 'Npx', 'Npt', 'Ncell',
+-- 'N%'), rounded down like WezTerm does; nil when the unit is unknown
+local function padding_px(value, cell, window_px, dpi)
+  if type(value) == 'number' then
+    return math.floor(value)
+  end
+  local n, unit = tostring(value):match('^%s*([%d%.]+)%s*(%S*)%s*$')
+  n = tonumber(n)
+  if not n then
+    return nil
+  end
+  if unit == 'px' or unit == '' then
+    return math.floor(n)
+  elseif unit == 'pt' then
+    return math.floor(n * dpi / 72)
+  elseif unit == 'cell' then
+    return math.floor(n * cell)
+  elseif unit == '%' then
+    return math.floor(n * window_px / 100)
+  end
+  return nil
+end
+
+-- Border thickness and the padding left beside it, in px. A padding thinner
+-- than the border stops at 0 (the panes then shrink by the rest). nil when
+-- the padding cannot be computed.
+local function frame_geometry(m, padding)
+  if not padding then
+    return nil
+  end
+  local left = padding_px(padding.left, m.cell_w, m.win_w, m.dpi)
+  local right = padding_px(padding.right, m.cell_w, m.win_w, m.dpi)
+  local top = padding_px(padding.top, m.cell_h, m.win_h, m.dpi)
+  local bottom = padding_px(padding.bottom, m.cell_h, m.win_h, m.dpi)
+  if not (left and right and top and bottom) then
+    return nil
+  end
+  local bx = math.floor(FRAME_X_CELLS * m.cell_w + 0.5)
+  local by = math.floor(FRAME_Y_CELLS * m.cell_h + 0.5)
+  return {
+    border_x = bx,
+    border_y = by,
+    padding = {
+      left = math.max(left - bx, 0),
+      right = math.max(right - bx, 0),
+      top = math.max(top - by, 0),
+      bottom = math.max(bottom - by, 0),
+    },
+  }
+end
+
+-- Cell size in whole px from the active tab (nil when not known yet)
+local function frame_cell_size(window)
+  local tab = window:active_tab()
+  local size = tab and tab:get_size() or nil
+  if not size or size.cols < 1 or size.rows < 1 or size.pixel_width < 1 or size.pixel_height < 1 then
+    return nil
+  end
+  return math.floor(size.pixel_width / size.cols + 0.5), math.floor(size.pixel_height / size.rows + 0.5)
+end
+
+-- Per window with a border: the padding without it, whether that padding is
+-- an override of its own (own), and the cell size used. In wezterm.GLOBAL
+-- because the overrides survive a config reload too.
+local function frame_state(window)
+  local all = wezterm.GLOBAL.sync_frames or {}
+  return all[tostring(window:window_id())]
+end
+
+local function set_frame_state(window, state)
+  local all = {}
+  for id, v in pairs(wezterm.GLOBAL.sync_frames or {}) do
+    all[id] = v
+  end
+  all[tostring(window:window_id())] = state
+  -- Reassign the whole table so the GLOBAL proxy stores the change
+  wezterm.GLOBAL.sync_frames = all
+end
+
+local function plain_padding(p)
+  return { left = p.left, right = p.right, top = p.top, bottom = p.bottom }
+end
+
+-- The cell size changed (font size, other display) since the border was drawn
+local function frame_is_stale(window)
+  local state = frame_state(window)
+  if not state then
+    return false
+  end
+  local cell_w, cell_h = frame_cell_size(window)
+  return cell_w ~= nil and (cell_w ~= state.cell_w or cell_h ~= state.cell_h)
+end
+
+-- Geometry for the border of this window, and the state to remember
+local function frame_for_window(window, overrides)
+  local old = overrides.window_frame and frame_state(window) or nil
+  local base, own
+  if old then
+    -- Already drawn: the override is our reduced padding, not the real one
+    base, own = plain_padding(old.padding), old.own
+  else
+    own = overrides.window_padding ~= nil
+    base = plain_padding(overrides.window_padding or window:effective_config().window_padding)
+  end
+  local cell_w, cell_h = frame_cell_size(window)
+  if not cell_w then
+    return nil
+  end
+  local dims = window:get_dimensions()
+  local geometry = frame_geometry({
+    cell_w = cell_w,
+    cell_h = cell_h,
+    win_w = dims.pixel_width,
+    win_h = dims.pixel_height,
+    dpi = dims.dpi,
+  }, base)
+  if not geometry then
+    return nil
+  end
+  return geometry, { padding = base, own = own, cell_w = cell_w, cell_h = cell_h }
+end
+
+-- Put the window padding back as it was without the border
+local function restore_padding(window, overrides)
+  local state = frame_state(window)
+  if state then
+    overrides.window_padding = state.own and plain_padding(state.padding) or nil
+    set_frame_state(window, nil)
+  end
+end
+
 -- Window border and pane split lines while the active tab is synced, in
 -- that session's color (nil = no border, theme split color). Other overrides
 -- (the light/dark toggle) are kept.
 local function sync_border(window, red)
   local overrides = window:get_config_overrides() or {}
   if red then
+    local ok, geometry, state = pcall(frame_for_window, window, overrides)
+    if ok and geometry then
+      overrides.window_padding = geometry.padding
+      set_frame_state(window, state)
+    else
+      wezterm.log_warn('sync border: padding not adjusted, the panes may shrink a little - window='
+        .. tostring(window:window_id()) .. ' reason=' .. (ok and 'unknown padding or cell size' or tostring(geometry)))
+      restore_padding(window, overrides)
+      geometry = nil
+    end
+    local border_x = geometry and (geometry.border_x .. 'px') or (FRAME_X_CELLS .. 'cell')
+    local border_y = geometry and (geometry.border_y .. 'px') or (FRAME_Y_CELLS .. 'cell')
     overrides.window_frame = {
-      border_left_width = '0.4cell',
-      border_right_width = '0.4cell',
-      border_top_height = '0.2cell',
-      border_bottom_height = '0.2cell',
+      border_left_width = border_x,
+      border_right_width = border_x,
+      border_top_height = border_y,
+      border_bottom_height = border_y,
       border_left_color = red,
       border_right_color = red,
       border_top_color = red,
@@ -855,6 +1005,7 @@ local function sync_border(window, red)
     overrides.colors.split = red
   else
     overrides.window_frame = nil
+    restore_padding(window, overrides)
     if overrides.colors then
       overrides.colors.split = nil
       if next(overrides.colors) == nil then
@@ -884,7 +1035,9 @@ local function sync_reconcile(window, pane)
   local overrides = window:get_config_overrides() or {}
   local have_border = overrides.window_frame and overrides.window_frame.border_left_color or nil
   local table_active = window:active_key_table() == SYNC_TABLE
-  if want_border ~= have_border then
+  -- A new font size changes the cell, so the border is measured again
+  local redraw = want_border ~= have_border or (want_border ~= nil and frame_is_stale(window))
+  if redraw then
     sync_border(window, want_border)
     table_active = false -- the override change clears the stack
   end
@@ -898,7 +1051,7 @@ local function sync_reconcile(window, pane)
   elseif not want_table and table_active then
     window:perform_action(action.ClearKeyTableStack, pane)
   end
-  if want_border ~= have_border then
+  if redraw then
     wezterm.log_info('sync reconciled - window=' .. tostring(window:window_id())
       .. ' border=' .. tostring(want_border) .. ' slot=' .. tostring(slot)
       .. ' key_table=' .. tostring(want_table))
@@ -2494,6 +2647,13 @@ M._compare = {
   has_end = compare_has_end,
   diff_script = compare_diff_script,
   start = compare_start,
+}
+
+-- For tests/sync_frame_spec.lua
+M._frame = {
+  geometry = frame_geometry,
+  set = sync_border,
+  stale = frame_is_stale,
 }
 
 -- Internals of the sync-safe swap, exposed for tests/sync_mouse_swap_spec.lua

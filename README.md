@@ -3,7 +3,7 @@
 Synchronized input and pane management for [WezTerm](https://wezterm.org).
 
 - **Sync input per tab.** Every key you type goes to all panes of the tab, like MobaXterm MultiExec or tmux `synchronize-panes`.
-  - Each sync session gets its own color, unique across windows. The color shows in the window border, the split lines, a `⟳` tab mark and a SYNC badge in the status bar.
+  - Each sync session gets its own color, unique across windows. The color shows in the window border, the split lines, a `⟳` tab mark and a SYNC badge in the status bar. The border uses space from the window padding, so panes keep their size.
   - Exclude a pane while syncing (it gets a tinted background): its key, or Cmd+Shift+click on the pane.
   - The mouse wheel scrolls all synced panes together.
   - Typed keys jump every pane back to the bottom.

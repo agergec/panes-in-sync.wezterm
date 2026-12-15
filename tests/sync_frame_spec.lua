@@ -1,0 +1,155 @@
+-- Unit tests for the sync border size (M._frame): the border takes its space
+-- from the window padding, so the panes keep their size. Run with
+-- tests/run.sh (loaded as a WezTerm config). Results go to $PIS_TEST_OUT.
+local wezterm = require 'wezterm'
+local out = assert(io.open(os.getenv('PIS_TEST_OUT'), 'w'))
+local ok_load, pis = pcall(dofile, os.getenv('PIS_ROOT') .. '/plugin/init.lua')
+if not ok_load then
+  out:write('FAILED load: ' .. tostring(pis) .. '\n')
+  out:close()
+  return {}
+end
+local F = pis._frame or {}
+
+local function eq(a, b, what)
+  if a ~= b then
+    error((what or 'value') .. ': expected ' .. tostring(b) .. ', got ' .. tostring(a), 2)
+  end
+end
+
+local function pad_eq(p, l, r, t, b)
+  eq(p.left, l, 'left')
+  eq(p.right, r, 'right')
+  eq(p.top, t, 'top')
+  eq(p.bottom, b, 'bottom')
+end
+
+-- 19x45 px cells in a 1500x1000 window at 144 dpi: border 8 px / 9 px
+local METRICS = { cell_w = 19, cell_h = 45, win_w = 1500, win_h = 1000, dpi = 144 }
+
+-- Fake window; overrides are kept like WezTerm keeps them
+local next_id = 9000
+local function fake_window(padding, overrides)
+  next_id = next_id + 1
+  local id = next_id
+  local w = { ov = overrides or {}, cell_w = 19, cell_h = 45, sets = 0 }
+  function w:window_id() return id end
+  function w:get_config_overrides() return self.ov end
+  function w:set_config_overrides(o) self.ov = o; self.sets = self.sets + 1 end
+  function w:effective_config() return { window_padding = self.ov.window_padding or padding } end
+  function w:get_dimensions() return { pixel_width = 1500, pixel_height = 1000, dpi = 144 } end
+  function w:active_tab()
+    return { get_size = function()
+      return { cols = 70, rows = 20, pixel_width = 70 * w.cell_w, pixel_height = 20 * w.cell_h }
+    end }
+  end
+  return w
+end
+local CELLS = { left = '1cell', right = '1cell', top = '1cell', bottom = '0.5cell' }
+
+local tests = {}
+
+tests.geometry_cells = function()
+  local g = F.geometry(METRICS, CELLS)
+  eq(g.border_x, 8, 'border_x')
+  eq(g.border_y, 9, 'border_y')
+  pad_eq(g.padding, 11, 11, 36, 13)
+end
+
+tests.geometry_numbers_and_px = function()
+  pad_eq(F.geometry(METRICS, { left = 20, right = '20px', top = 10, bottom = '9px' }).padding, 12, 12, 1, 0)
+end
+
+tests.geometry_pt_and_percent = function()
+  -- 10pt at 144 dpi = 20 px; 2% of 1500 = 30 px; 5% of 1000 = 50 px
+  pad_eq(F.geometry(METRICS, { left = '10pt', right = '2%', top = '5%', bottom = '10pt' }).padding, 12, 22, 41, 11)
+end
+
+tests.geometry_thin_padding_stops_at_zero = function()
+  pad_eq(F.geometry(METRICS, { left = 0, right = 3, top = 0, bottom = 0 }).padding, 0, 0, 0, 0)
+end
+
+tests.geometry_unknown_unit_is_nil = function()
+  eq(F.geometry(METRICS, { left = '1em', right = 0, top = 0, bottom = 0 }), nil, 'geometry')
+  eq(F.geometry(METRICS, nil), nil, 'geometry')
+end
+
+tests.border_on_takes_space_from_padding = function()
+  local w = fake_window(CELLS)
+  F.set(w, 'red')
+  eq(w.ov.window_frame.border_left_width, '8px', 'left width')
+  eq(w.ov.window_frame.border_bottom_height, '9px', 'bottom height')
+  eq(w.ov.window_frame.border_left_color, 'red', 'color')
+  eq(w.ov.colors.split, 'red', 'split')
+  pad_eq(w.ov.window_padding, 11, 11, 36, 13)
+end
+
+tests.border_off_restores_everything = function()
+  local w = fake_window(CELLS, { color_scheme = 'X' })
+  F.set(w, 'red')
+  F.set(w, nil)
+  eq(w.ov.window_frame, nil, 'frame')
+  eq(w.ov.window_padding, nil, 'padding')
+  eq(w.ov.colors, nil, 'colors')
+  eq(w.ov.color_scheme, 'X', 'other override')
+end
+
+tests.border_off_restores_own_padding_override = function()
+  local w = fake_window(CELLS, { window_padding = { left = 30, right = 30, top = 30, bottom = 30 } })
+  F.set(w, 'red')
+  pad_eq(w.ov.window_padding, 22, 22, 21, 21)
+  F.set(w, nil)
+  pad_eq(w.ov.window_padding, 30, 30, 30, 30)
+end
+
+tests.recolor_does_not_shrink_padding_twice = function()
+  local w = fake_window(CELLS)
+  F.set(w, 'red')
+  F.set(w, 'blue')
+  eq(w.ov.window_frame.border_left_color, 'blue', 'color')
+  pad_eq(w.ov.window_padding, 11, 11, 36, 13)
+  F.set(w, nil)
+  eq(w.ov.window_padding, nil, 'padding')
+end
+
+tests.font_size_change_is_stale_until_redrawn = function()
+  local w = fake_window(CELLS)
+  eq(F.stale(w), false, 'no border')
+  F.set(w, 'red')
+  eq(F.stale(w), false, 'fresh')
+  w.cell_w, w.cell_h = 24, 56
+  eq(F.stale(w), true, 'after font size change')
+  F.set(w, 'red')
+  eq(F.stale(w), false, 'redrawn')
+  -- border 10 / 11 px
+  pad_eq(w.ov.window_padding, 14, 14, 45, 17)
+end
+
+tests.unknown_unit_keeps_padding_alone = function()
+  local w = fake_window({ left = '1em', right = 0, top = 0, bottom = 0 })
+  F.set(w, 'red')
+  eq(w.ov.window_frame.border_left_width, '0.4cell', 'left width')
+  eq(w.ov.window_padding, nil, 'padding')
+  eq(F.stale(w), false, 'not stale')
+end
+
+local names = {}
+for name in pairs(tests) do
+  table.insert(names, name)
+end
+table.sort(names)
+local failed = 0
+for _, name in ipairs(names) do
+  local ok, err = pcall(tests[name])
+  if not ok then
+    failed = failed + 1
+    out:write('FAIL ' .. name .. ': ' .. tostring(err) .. '\n')
+  end
+end
+if failed == 0 then
+  out:write('PASS ' .. #names .. '\n')
+else
+  out:write('FAILED ' .. failed .. ' of ' .. #names .. '\n')
+end
+out:close()
+return {}
