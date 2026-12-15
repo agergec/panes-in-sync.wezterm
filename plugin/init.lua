@@ -464,19 +464,25 @@ local function sync_color_entry(slot)
   return SYNC_COLORS[slot] or SYNC_COLORS[1]
 end
 
--- ansi list per scheme name; get_builtin_schemes() builds a large table, so it
--- runs once per scheme, not on every status tick
+-- ansi list per scheme name ('' = no color_scheme set); get_builtin_schemes()
+-- builds a large table, so it runs once per scheme, not on every status tick
 local sync_scheme_ansi = {}
 
 -- Concrete color string of a slot in the window's current scheme (for the
 -- window border, which takes no palette names)
 local function sync_slot_color(window, slot)
   local overrides = window:get_config_overrides() or {}
-  local scheme = overrides.color_scheme or config.color_scheme
+  local scheme = overrides.color_scheme or config.color_scheme or ''
   local ansi = sync_scheme_ansi[scheme]
   if ansi == nil then
     local ok, result = pcall(function()
-      return wezterm.color.get_builtin_schemes()[scheme].ansi
+      local builtin = scheme ~= '' and wezterm.color.get_builtin_schemes()[scheme] or nil
+      if builtin then
+        return builtin.ansi
+      end
+      -- The user's own scheme or colors; with neither, WezTerm's defaults
+      local palette = window:effective_config().resolved_palette
+      return palette and palette.ansi or wezterm.color.get_default_colors().ansi
     end)
     if ok and result then
       ansi = result
@@ -2663,6 +2669,7 @@ M._frame = {
   geometry = frame_geometry,
   set = sync_border,
   stale = frame_is_stale,
+  color = sync_slot_color,
 }
 
 -- Internals of the sync-safe swap, exposed for tests/sync_mouse_swap_spec.lua

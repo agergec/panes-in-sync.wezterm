@@ -133,6 +133,48 @@ tests.unknown_unit_keeps_padding_alone = function()
   eq(F.stale(w), false, 'not stale')
 end
 
+-- Session color when the scheme is not a built-in one
+
+local function color_window(scheme, palette)
+  local w = fake_window(CELLS, { color_scheme = scheme })
+  w.config_reads = 0
+  function w:effective_config()
+    self.config_reads = self.config_reads + 1
+    return { window_padding = CELLS, resolved_palette = palette }
+  end
+  return w
+end
+local PALETTE = { ansi = { '#000000', '#aa0000', '#00aa00', '#aaaa00', '#0000aa', '#aa00aa', '#00aaaa', '#aaaaaa' } }
+
+-- Without any scheme or colors WezTerm reports a palette with no ansi list
+tests.color_without_scheme_comes_from_the_default_colors = function()
+  pis.apply_to_config({ keys = {} }, { command_palette = false })
+  local default = wezterm.color.get_default_colors().ansi
+  local w = color_window(nil, {})
+  eq(F.color(w, 1), default[2], 'first session')
+  eq(F.color(w, 2) ~= F.color(w, 1), true, 'second session differs')
+  eq(w.config_reads, 1, 'config read once')
+end
+
+tests.color_of_custom_scheme_comes_from_the_palette = function()
+  pis.apply_to_config({ keys = {} }, { command_palette = false })
+  eq(F.color(color_window('My own scheme', PALETTE), 1), '#aa0000', 'color')
+end
+
+tests.color_falls_back_to_red = function()
+  pis.apply_to_config({ keys = {} }, { command_palette = false })
+  local w = color_window('Unreadable scheme', nil)
+  function w:effective_config() error('not available') end
+  eq(F.color(w, 1), 'red', 'color')
+end
+
+tests.color_of_builtin_scheme_is_unchanged = function()
+  pis.apply_to_config({ keys = {}, color_scheme = 'Catppuccin Mocha' }, { command_palette = false })
+  local w = color_window(nil, PALETTE)
+  eq(F.color(w, 1), '#f38ba8', 'color')
+  eq(w.config_reads, 0, 'config not read')
+end
+
 local names = {}
 for name in pairs(tests) do
   table.insert(names, name)
