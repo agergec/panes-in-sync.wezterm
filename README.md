@@ -21,8 +21,8 @@ Synchronized input and pane management for [WezTerm](https://wezterm.org).
   - main on top
   - **disband**: every other pane to its own tab
 - **Compare a file in two panes.** For servers you can only reach interactively (PAM gateways, jump hosts) that can't reach each other. Give a path; the plugin prints the file in both panes as base64 between marker lines, reads it back from the panes and compares the bytes on your machine. Identical files get a notice; otherwise a side-by-side diff opens in a new tab (with [delta](https://github.com/dandavison/delta) if installed, else `diff -u`). Tabs vs spaces, trailing spaces and CRLF all show. See [Compare a file](#compare-a-file).
-- **Pane count on the tab.** A tab with 2 or more panes shows the count as a boxed number in front of its title (10 or more: a 9+ box), so split tabs don't go unnoticed. Turn it off with `pane_count_mark = false`.
-- **Zoom indicator.** When a pane is zoomed (it hides the other panes of its tab), the tab gets a 󰊓 mark and the status bar a `ZOOM 1/4` badge (1 of 4 panes visible).
+- **Split tabs stand out.** A tab with 2 or more panes gets a grid icon in front of its title, so it doesn't go unnoticed. Prefer the number of panes? Set `pane_count_mark = 'count'`; `false` turns the mark off.
+- **Zoom indicator.** When a pane is zoomed (it hides the other panes of its tab), the grid on the tab turns into a focus icon and the status bar shows a `ZOOM 1/4` badge (1 of 4 panes visible).
 - **Status-bar notices.** Short messages appear in the right status bar; macOS blocks WezTerm's toast notifications.
 - **Inactive-pane dimming**, so the focused pane stands out (optional).
 
@@ -118,7 +118,7 @@ bind your zoom key to `pis.actions.zoom_toggle` instead of
 | `sync_exclude_click` | `{ mods = 'CMD\|SHIFT' }` | click with these mods excludes / includes a pane while syncing; `false`: off |
 | `command_palette` | `true` | register `augment-command-palette` |
 | `extra_palette_entries` | `{}` | your entries, listed between the Sync and Pane groups |
-| `pane_count_mark` | `true` | boxed pane count on tabs with 2+ panes; `false`: zoom mark only |
+| `pane_count_mark` | `'grid'` | mark on tabs with 2+ panes: `'grid'` = a grid, replaced by the focus icon while zoomed; `'count'` (or `true`) = boxed pane count; `false` = focus icon only |
 | `sync_tab_icon` | `false` | `true`: also put a `⟳` mark in front of a synced tab's title (the title has the session color either way) |
 | `sync_border` | `false` | `true`: draw a window border in the session color while the active tab is synced |
 | `inactive_pane_hsb` | `{ saturation = 0.7, brightness = 0.65 }` | `false` keeps yours |

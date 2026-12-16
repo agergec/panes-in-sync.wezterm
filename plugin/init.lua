@@ -17,8 +17,8 @@
     main left, main top; disband a tab into one tab per pane.
   • Compare a file in two panes (servers reachable only interactively):
     base64 between marker lines, read back from the panes, diffed locally.
-  • Tab marks: boxed pane count in front of the title of tabs with 2+ panes, a zoom
-    glyph for a zoomed tab, the session color for a synced tab.
+  • Tab marks: a grid (or the boxed pane count) in front of the title
+    of tabs with 2+ panes, a focus icon for a zoomed tab, the session color for a synced tab.
   • Status-bar notices (macOS blocks WezTerm's toast notifications).
   • Stronger dimming of inactive panes (optional).
 
@@ -124,10 +124,25 @@ end
 -- WezTerm shows nothing for it. M.tab_mark adds a mark in front of the tab
 -- title and M.status_cells a "ZOOM 1/4" badge (1 of 4 panes visible). Only
 -- for tabs with 2+ panes: a single pane can't be zoomed in a visible way.
-local ZOOM_GLYPH = wezterm.nerdfonts.md_fullscreen
+local ZOOM_GLYPH = wezterm.nerdfonts.md_image_filter_center_focus
 
--- Tabs with 2+ panes are easy to miss in the tab bar: M.tab_mark puts this
--- glyph and the pane count in front of their title (option pane_count_mark)
+-- Tabs with 2+ panes are easy to miss in the tab bar: M.tab_mark puts a grid
+-- (or, as an option, the pane count) in front of their title. Option
+-- pane_count_mark: 'grid' (default), 'count' (or true), false = zoom mark only.
+local PANES_GLYPH = wezterm.nerdfonts.md_view_grid
+
+local function pane_mark_mode_of(value)
+  if value == false then
+    return false
+  elseif value == true or value == 'count' then
+    return 'count'
+  end
+  if value ~= nil and value ~= 'grid' then
+    wezterm.log_warn('panes-in-sync: unknown pane_count_mark "' .. tostring(value) .. '", using "grid"')
+  end
+  return 'grid'
+end
+
 -- Boxed digit for the pane count (2..9); 10 or more panes show the "9+" box.
 -- A badge, so it does not read as part of the tab index next to it.
 local function pane_count_glyph(count)
@@ -139,7 +154,7 @@ end
 
 -- Set by M.apply_to_config from the pane_count_mark, sync_tab_icon and
 -- sync_border options
-local pane_count_mark_on = true
+local pane_mark_mode = 'grid'
 local sync_tab_icon_on = false
 local sync_border_on = false
 
@@ -176,21 +191,24 @@ local function zoom_pane_count(tab_id)
 end
 
 -- Mark cells for a tab with `count` panes (bold, then ResetAttributes so the
--- title keeps the tab's colors), and their width in cells. With show_count:
--- "<boxed N> " for 2+ panes, "<zoom> <boxed N> " when zoomed. Without: "<zoom> " for a
--- zoomed tab only. nil when there is nothing to mark.
-local function pane_mark_cells(count, zoomed, show_count)
+-- title keeps the tab's colors), and their width in cells. Mode 'grid':
+-- "<grid> " for 2+ panes, "<zoom> " instead when zoomed. 'count': "<boxed N> ",
+-- "<zoom> <boxed N> " when zoomed. false: "<zoom> " for a zoomed tab only.
+-- nil when there is nothing to mark.
+local function pane_mark_cells(count, zoomed, mode)
   if (count or 0) < 2 then
     return nil
   end
   local text
-  if show_count then
+  if mode == 'count' then
     text = pane_count_glyph(count) .. ' '
     if zoomed then
       text = ZOOM_GLYPH .. ' ' .. text
     end
   elseif zoomed then
     text = ZOOM_GLYPH .. ' '
+  elseif mode == 'grid' then
+    text = PANES_GLYPH .. ' '
   else
     return nil
   end
@@ -2416,9 +2434,10 @@ local DEFAULTS = {
   -- Dim inactive panes so the focused one stands out (WezTerm's default is
   -- saturation 0.9 / brightness 0.8); false leaves config.inactive_pane_hsb
   inactive_pane_hsb = { saturation = 0.7, brightness = 0.65 },
-  -- Boxed pane count (2-9, 9+) in front of the title of tabs with 2+ panes
-  -- (via M.tab_mark); false: only the zoom glyph of a zoomed tab
-  pane_count_mark = true,
+  -- Mark in front of the title of tabs with 2+ panes (via M.tab_mark):
+  -- 'grid' = a grid, replaced by the focus icon while a pane is zoomed;
+  -- 'count' (or true) = boxed pane count (2-9, 9+); false = focus icon only
+  pane_count_mark = 'grid',
   -- A synced tab's title is always drawn in the session color; true also
   -- puts a "⟳ " mark in front of it (via M.tab_mark)
   sync_tab_icon = false,
@@ -2462,7 +2481,7 @@ function M.apply_to_config(c, opts)
   config = c
   local o = merged_opts(opts)
   refresh_status_fn = o.refresh_status
-  pane_count_mark_on = o.pane_count_mark ~= false
+  pane_mark_mode = pane_mark_mode_of(o.pane_count_mark)
   sync_tab_icon_on = o.sync_tab_icon == true
   sync_border_on = o.sync_border == true
   wezterm.log_info('panes-in-sync: applying - layout=' .. (type(o.layout) == 'table' and 'custom' or tostring(o.layout))
@@ -2470,7 +2489,7 @@ function M.apply_to_config(c, opts)
     .. ' exclude=' .. o.sync_exclude_key.mods .. '+' .. o.sync_exclude_key.key
     .. ' move=' .. o.pane_move_key.mods .. '+' .. o.pane_move_key.key
     .. ' compare=' .. (o.compare_key and (o.compare_key.mods .. '+' .. o.compare_key.key) or 'off')
-    .. ' pane_count_mark=' .. tostring(pane_count_mark_on)
+    .. ' pane_count_mark=' .. tostring(pane_mark_mode)
     .. ' sync_tab_icon=' .. tostring(sync_tab_icon_on)
     .. ' sync_border=' .. tostring(sync_border_on)
     .. ' exclude_click=' .. (o.sync_exclude_click and o.sync_exclude_click.mods or 'off')
@@ -2616,9 +2635,9 @@ end
 -- Cells and width of the marks; slot = the tab's sync color slot or nil.
 -- The fancy tab bar draws the whole title in the color of its first
 -- character, so on a synced tab the pane count gets the session color too.
-local function tab_mark_cells(count, zoomed, show_count, slot, show_icon)
+local function tab_mark_cells(count, zoomed, mode, slot, show_icon)
   local cells, width = {}, 0
-  local pane_cells, pane_width = pane_mark_cells(count, zoomed, show_count)
+  local pane_cells, pane_width = pane_mark_cells(count, zoomed, mode)
   if pane_cells and slot then
     table.insert(cells, { Foreground = { AnsiColor = sync_color_entry(slot).name } })
   end
@@ -2650,7 +2669,7 @@ end
 -- zoom glyph for a zoomed tab. The second value is the width in cells.
 function M.tab_mark(tab_id)
   local count, zoomed = tab_pane_state(tab_id)
-  return tab_mark_cells(count, zoomed, pane_count_mark_on, sync_tab_slot(tab_id), sync_tab_icon_on)
+  return tab_mark_cells(count, zoomed, pane_mark_mode, sync_tab_slot(tab_id), sync_tab_icon_on)
 end
 
 -- Call after window:set_config_overrides() (e.g. a light/dark toggle): the
@@ -2727,8 +2746,8 @@ M._swap = {
 M._tabmark = {
   pane_mark = pane_mark_cells,
   cells = tab_mark_cells,
-  count_enabled = function()
-    return pane_count_mark_on
+  pane_mark_mode = function()
+    return pane_mark_mode
   end,
   icon_enabled = function()
     return sync_tab_icon_on
