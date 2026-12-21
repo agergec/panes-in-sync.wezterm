@@ -5,6 +5,7 @@ Synchronized input and pane management for [WezTerm](https://wezterm.org).
 - **Sync input per tab.** Every key you type goes to all panes of the tab, like MobaXterm MultiExec or tmux `synchronize-panes`.
   - Each sync session gets its own color, unique across windows. The color shows in the tab title, the split lines and a SYNC badge in the status bar. Optional: a window border (`sync_border = true`; it uses space from the window padding, so panes keep their size) and a `⟳` mark on the tab (`sync_tab_icon = true`).
   - Exclude a pane while syncing (it gets a tinted background): its key, or Cmd+Shift+click on the pane.
+  - Sync only some panes: with sync off, the same key or click starts sync on that pane alone; each further pane you click joins. Excluding the last included pane turns sync off.
   - The mouse wheel scrolls all synced panes together.
   - Typed keys jump every pane back to the bottom.
   - While sync is on, the command palette key opens a sync-safe command list, pane swap included.
@@ -80,8 +81,8 @@ override change clears WezTerm's key table stack.
 | macOS | Windows / Linux | Action |
 |---|---|---|
 | `Cmd+Shift+E` | `Ctrl+Shift+E` | Sync input on/off for this tab |
-| `Cmd+Shift+X` | `Ctrl+Shift+O` | While syncing: exclude / include this pane |
-| `Cmd+Shift+click` | `Ctrl+Shift+click` | While syncing: exclude / include the clicked pane |
+| `Cmd+Shift+X` | `Ctrl+Shift+O` | While syncing: exclude / include this pane. Sync off: start sync on this pane only |
+| `Cmd+Shift+click` | `Ctrl+Shift+click` | While syncing: exclude / include the clicked pane. Sync off: start sync on that pane only |
 | `Cmd+Shift+J` | `Ctrl+Shift+J` | Pane mover: send / bring / gather / layouts |
 | `Cmd+Shift+K` | `Ctrl+Shift+Y` | Compare a file with another pane |
 | `Cmd+Shift+P` | `Ctrl+Shift+P` | Command palette (sync-safe list while syncing) |
@@ -116,6 +117,7 @@ bind your zoom key to `pis.actions.zoom_toggle` instead of
 | `command_palette_key` | `{ key = 'P', mods = 'CMD\|SHIFT' }` | existing binding is redirected, or added |
 | `sync_mouse_wheel` | `true` | wheel scrolls all synced panes |
 | `sync_exclude_click` | `{ mods = 'CMD\|SHIFT' }` | click with these mods excludes / includes a pane while syncing; `false`: off |
+| `sync_select_start` | `true` | with sync off, the exclude key / click starts sync on that pane only, and more clicks add panes; `false`: they do nothing without sync |
 | `command_palette` | `true` | register `augment-command-palette` |
 | `extra_palette_entries` | `{}` | your entries, listed between the Sync and Pane groups |
 | `pane_count_mark` | `'grid'` | mark on tabs with 2+ panes: `'grid'` = a grid, replaced by the focus icon while zoomed; `'count'` (or `true`) = boxed pane count; `false` = focus icon only |

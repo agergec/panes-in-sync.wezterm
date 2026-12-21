@@ -7,7 +7,9 @@
   • Sync input per tab (MobaXterm MultiExec / tmux synchronize-panes): every
     key typed goes to all panes of the tab. Each sync session gets its own
     color, unique across windows (tab title, split lines, SYNC status
-    badge; optional window border and ⟳ tab mark). Exclude a pane while syncing (key or Cmd+Shift+click);
+    badge; optional window border and ⟳ tab mark). Exclude a pane while
+    syncing (key or Cmd+Shift+click), or start sync on chosen panes only (the
+    same key / click with sync off);
     the mouse wheel scrolls all synced panes; typed keys jump every pane to the
     bottom. A sync-safe command picker (pane swap included) replaces the
     command palette while sync is on.
@@ -157,6 +159,7 @@ end
 local pane_mark_mode = 'grid'
 local sync_tab_icon_on = false
 local sync_border_on = false
+local sync_select_start_on = true
 
 -- Pane count of a tab and whether one of its panes is zoomed; 0, false when
 -- the tab is gone or the mux can't be asked
@@ -1104,6 +1107,16 @@ local function sync_reconcile(window, pane)
   end
 end
 
+-- Exclusions only live while the tab is synced
+local function sync_clear_exclusions(window, tab)
+  for _, p in ipairs(tab:panes()) do
+    if sync_is_excluded(p) then
+      sync_set_excluded(p, false)
+      sync_paint(window, p, false)
+    end
+  end
+end
+
 -- Turn sync on/off for the active tab
 local sync_toggle = wezterm.action_callback(function(window, pane)
   local tab = window:active_tab()
@@ -1115,13 +1128,7 @@ local sync_toggle = wezterm.action_callback(function(window, pane)
   -- The toggle key also ends a swap pause (resume or stay off, as asked)
   swap_pauses[window:window_id()] = nil
   if not turn_on then
-    -- Exclusions only live while the tab is synced
-    for _, p in ipairs(tab:panes()) do
-      if sync_is_excluded(p) then
-        sync_set_excluded(p, false)
-        sync_paint(window, p, false)
-      end
-    end
+    sync_clear_exclusions(window, tab)
   end
   sync_reconcile(window, pane)
   wezterm.log_info('sync input toggled - on=' .. tostring(turn_on)
@@ -1132,17 +1139,74 @@ local sync_toggle = wezterm.action_callback(function(window, pane)
 end)
 
 
--- Exclude / re-include the focused pane. Only meaningful while syncing.
+-- What the exclude key / click does on a pane (pure, for the tests):
+--   'start'  sync is off: turn it on with only this pane included (option
+--            sync_select_start, tabs with 2+ panes)
+--   'toggle' exclude / include this pane
+--   'stop'   this is the last included pane: turn sync off instead, since
+--            no pane would receive keys any more
+--   'ignore' nothing to do
+local function sync_select_step(sync_on, pane_ids, excluded, clicked_id, select_start)
+  if not sync_on then
+    if select_start and #pane_ids >= 2 then
+      return 'start'
+    end
+    return 'ignore'
+  end
+  local clicked_key = tostring(clicked_id)
+  if excluded[clicked_key] == true then
+    return 'toggle'
+  end
+  for _, id in ipairs(pane_ids) do
+    local key = tostring(id)
+    if key ~= clicked_key and excluded[key] ~= true then
+      return 'toggle'
+    end
+  end
+  return 'stop'
+end
+
+-- Exclude / re-include the focused (or Cmd+Shift+clicked) pane. With sync
+-- off, it starts sync on that pane alone; more presses / clicks add panes.
 local sync_exclude_toggle = wezterm.action_callback(function(window, pane)
-  if not sync_is_on(window) then
-    wezterm.log_info('sync exclude ignored - sync is off, pane=' .. tostring(pane:pane_id()))
+  local tab = window:active_tab()
+  if not tab then
     return
   end
-  local excluded = not sync_is_excluded(pane)
-  sync_set_excluded(pane, excluded)
-  sync_paint(window, pane, excluded)
-  wezterm.log_info('sync exclude toggled - pane=' .. tostring(pane:pane_id())
-    .. ' excluded=' .. tostring(excluded))
+  local panes = tab:panes()
+  local ids = {}
+  for _, p in ipairs(panes) do
+    table.insert(ids, p:pane_id())
+  end
+  local step = sync_select_step(sync_tab_is_on(tab), ids, sync_excluded(), pane:pane_id(), sync_select_start_on)
+  wezterm.log_info('sync exclude pressed - pane=' .. tostring(pane:pane_id()) .. ' tab=' .. tostring(tab:tab_id())
+    .. ' panes=' .. tostring(#ids) .. ' step=' .. step)
+  if step == 'ignore' then
+    return
+  elseif step == 'start' then
+    sync_set_tab(tab, true)
+    swap_pauses[window:window_id()] = nil
+    for _, p in ipairs(panes) do
+      if p:pane_id() ~= pane:pane_id() then
+        sync_set_excluded(p, true)
+        sync_paint(window, p, true)
+      end
+    end
+    sync_reconcile(window, pane)
+    wezterm.log_info('sync started on chosen panes - tab=' .. tostring(tab:tab_id()) .. ' pane=' .. tostring(pane:pane_id()))
+  elseif step == 'stop' then
+    sync_set_tab(tab, false)
+    swap_pauses[window:window_id()] = nil
+    sync_clear_exclusions(window, tab)
+    sync_reconcile(window, pane)
+    wezterm.log_info('sync stopped - last included pane excluded, tab=' .. tostring(tab:tab_id()))
+  else
+    local excluded = not sync_is_excluded(pane)
+    sync_set_excluded(pane, excluded)
+    sync_paint(window, pane, excluded)
+    wezterm.log_info('sync exclude toggled - pane=' .. tostring(pane:pane_id())
+      .. ' excluded=' .. tostring(excluded))
+  end
   pcall(function()
     refresh_status(window, pane)
   end)
@@ -2426,6 +2490,9 @@ local DEFAULTS = {
   -- pane (like sync_exclude_key, without focusing it first). Shift also
   -- bypasses mouse reporting, so it works over vim / htop. false: off
   sync_exclude_click = { mods = IS_MAC and 'CMD|SHIFT' or 'CTRL|SHIFT' },
+  -- With sync off, the exclude key / click starts sync on that pane alone;
+  -- further presses / clicks add panes. false: they do nothing without sync
+  sync_select_start = true,
   -- Register 'augment-command-palette' with the plugin's entries plus
   -- extra_palette_entries (false: build the palette yourself, see
   -- M.palette_entries)
@@ -2484,6 +2551,7 @@ function M.apply_to_config(c, opts)
   pane_mark_mode = pane_mark_mode_of(o.pane_count_mark)
   sync_tab_icon_on = o.sync_tab_icon == true
   sync_border_on = o.sync_border == true
+  sync_select_start_on = o.sync_select_start ~= false
   wezterm.log_info('panes-in-sync: applying - layout=' .. (type(o.layout) == 'table' and 'custom' or tostring(o.layout))
     .. ' sync=' .. o.sync_toggle_key.mods .. '+' .. o.sync_toggle_key.key
     .. ' exclude=' .. o.sync_exclude_key.mods .. '+' .. o.sync_exclude_key.key
@@ -2492,6 +2560,7 @@ function M.apply_to_config(c, opts)
     .. ' pane_count_mark=' .. tostring(pane_mark_mode)
     .. ' sync_tab_icon=' .. tostring(sync_tab_icon_on)
     .. ' sync_border=' .. tostring(sync_border_on)
+    .. ' select_start=' .. tostring(sync_select_start_on)
     .. ' exclude_click=' .. (o.sync_exclude_click and o.sync_exclude_click.mods or 'off')
     .. ' palette=' .. tostring(o.command_palette)
     .. ' extra_entries=' .. tostring(#(o.extra_palette_entries or {})))
@@ -2729,6 +2798,13 @@ M._frame = {
 }
 
 -- Internals of the sync-safe swap, exposed for tests/sync_mouse_swap_spec.lua
+M._select = {
+  step = sync_select_step,
+  enabled = function()
+    return sync_select_start_on
+  end,
+}
+
 M._swap = {
   plan = swap_plan,
   signature = swap_signature,
