@@ -564,6 +564,14 @@ end
 -- pane's tty for mux (unix domain) panes, where inject_output does not work.
 -- A program that resets the terminal (`reset`) clears the tint; toggling
 -- the exclusion off and on brings it back.
+-- A color sequence gives the pane a palette of its own, copied from the
+-- config at that moment, and WezTerm draws the split lines in the ACTIVE
+-- pane's palette. So a tinted (or once tinted) pane froze the split color:
+-- the sync color vanished as soon as such a pane got the focus. Hence every
+-- paint starts with OSC 104 (no colors listed = drop the pane's own palette,
+-- follow the config again), and the excluded panes are painted again after
+-- each split color change (sync_reconcile emits REPAINT_EVENT). Side effect:
+-- colors a program in the pane set itself are reset too.
 local SYNC_TINT_MIX = 0.28
 
 local function sync_tint_color(window)
@@ -586,9 +594,9 @@ end
 local function sync_paint(window, p, excluded)
   local seq
   if excluded then
-    seq = '\27]11;' .. sync_tint_color(window) .. '\27\\'
+    seq = '\27]104\27\\\27]11;' .. sync_tint_color(window) .. '\27\\'
   else
-    seq = '\27]111\27\\'
+    seq = '\27]104\27\\\27]111\27\\'
   end
   local ok, err = pcall(function()
     if p:get_domain_name() == 'local' then
@@ -1089,6 +1097,9 @@ local function sync_reconcile(window, pane)
   if redraw then
     sync_border(window, want_color)
     table_active = false -- the override change clears the stack
+    -- Tinted panes keep the split color they were painted with: paint them
+    -- again once the new color is in effect (see sync_paint)
+    wezterm.emit(REPAINT_EVENT, window)
   end
   if want_table and not table_active then
     window:perform_action(action.ActivateKeyTable {

@@ -240,6 +240,7 @@ Pull requests with presets for more layouts are welcome.
 ## How it works
 
 - **Sync** is a key table that binds every key worth mirroring. Each binding re-sends the key to every pane of the tab with `SendKey`, so each pane encodes it for its own mode (vim, bracketed paste, …). WezTerm has no "any key" hook, so a key that isn't in the table reaches only the focused pane.
+- **The tint of an excluded pane** is the terminal's own "set background" sequence (OSC 11). Such a sequence gives the pane a palette of its own, and WezTerm draws the split lines in the focused pane's palette, so each paint first drops that palette (OSC 104) and the tinted panes are painted again whenever the sync color changes. This keeps the split lines in the sync color whichever pane has the focus. Side effect: colors that a program in the pane set for itself are reset when the pane is excluded or included.
 - **Pane moves and layouts** run `wezterm cli split-pane --move-pane-id` / `move-pane-to-new-tab` against the GUI's own socket, as one background script, so the GUI never blocks.
 
 ## Credits
